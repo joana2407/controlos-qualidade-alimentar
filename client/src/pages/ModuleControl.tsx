@@ -1,6 +1,7 @@
 import {
   BinaryResultPicker,
   ContextualHelpIcon,
+  ResultBadge,
   ResultPicker,
 } from "@/components/quality/QualityUi";
 import { Badge } from "@/components/ui/badge";
@@ -79,6 +80,7 @@ import { trpc } from "@/lib/trpc";
 import { useQualityAccess } from "@/contexts/QualityAccessContext";
 import { FragileOperationsPanel } from "@/components/quality/FragileOperationsPanel";
 import { DISPATCH_CONTROL_CATALOG } from "@shared/dispatch-control";
+import { weeklyChecklistItemsForFactory } from "@shared/weekly-checklist";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -163,6 +165,7 @@ const CONTROL_ICONS = {
   sensory: FlaskConical,
   shelf_life: PackageSearch,
   monthly_checklist: ClipboardCheck,
+  weekly_checklist: ClipboardCheck,
   suggestion_boxes: Lightbulb,
   fragile_items: Boxes,
   dispatch_control: Truck,
@@ -1916,6 +1919,7 @@ function ModuleHeader({
         "Controlo de amostras em shelf-life": "shelf_life",
         "Checklist mensal": "monthly_checklist",
         "Checklist Mensal": "monthly_checklist",
+        "Controlo Semanal": "weekly_checklist",
         "Caixas de sugestões": "suggestion_boxes",
         Quebráveis: "fragile_items",
         "Controlo à expedição": "dispatch_control",
@@ -3004,6 +3008,7 @@ export default function ModuleControl() {
             {module === "monthly_checklist" && (
               <MonthlyChecklistV2 {...props} />
             )}
+            {module === "weekly_checklist" && <WeeklyChecklist {...props} />}
             {module === "suggestion_boxes" && (
               <SuggestionBoxes {...props} factoryId={factoryId} />
             )}
@@ -5965,16 +5970,335 @@ export function ShelfLife({ createEntry }: any) {
   );
 }
 
+export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
+  const { factories, factoryId, setFactoryId } = useControlFactory();
+  const operationalDateScope = useControlOperationalDate();
+  const utils = trpc.useUtils();
+  const progressInput = useMemo(
+    () => ({ factoryId: Number(factoryId) || 0, plannedTaskId }),
+    [factoryId, plannedTaskId]
+  );
+  const progress = trpc.quality.weeklyChecklistProgress.useQuery(progressInput, {
+    enabled: Boolean(factoryId),
+  });
+  const taskId = progress.data?.taskId ?? null;
+  const scope = JSON.stringify([factoryId, plannedTaskId ?? null, taskId]);
+  const slotKey = (itemId: string, itemArea: string) =>
+    JSON.stringify(["weekly", itemId, itemArea]);
+  type SavedPoint = {
+    itemId: string;
+    area: string;
+    result: Result | null;
+    notes: string | null;
+  };
+  type DraftState = {
+    scope: string;
+    results: Record<string, Result>;
+    notes: Record<string, string>;
+    saved: Record<string, SavedPoint>;
+  };
+  const [draft, setDraft] = useState<DraftState>({
+    scope, results: {}, notes: {}, saved: {},
+  });
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const latestScope = useRef(scope);
+  const [saveError, setSaveError] = useState("");
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  useEffect(() => {
+    latestScope.current = scope;
+    setDraft(current => current.scope === scope
+      ? current
+      : { scope, results: {}, notes: {}, saved: {} });
+    setSaveError("");
+    setNeedsRefresh(false);
+  }, [scope]);
+  // Never expose the previous factory/task's drafts, even before effects run.
+  const results = draft.scope === scope ? draft.results : {};
+  const notes = draft.scope === scope ? draft.notes : {};
+  const localSaved = draft.scope === scope ? draft.saved : {};
+  const expectedSlots = useMemo(
+    () => new Set(progress.data?.expectedSlots ?? []),
+    [progress.data?.expectedSlots]
+  );
+  const saved = useMemo(() => {
+    const points = new Map<string, SavedPoint>();
+    Object.entries(localSaved).forEach(([key, point]) => {
+      if (expectedSlots.has(key)) points.set(key, point);
+    });
+    progress.data?.completed.forEach(point => {
+      const key = slotKey(point.itemId, point.area);
+      if (expectedSlots.has(key)) points.set(key, point);
+    });
+    return points;
+  }, [localSaved, progress.data?.completed, expectedSlots]);
+  const items = useMemo(
+    () => (factoryId ? weeklyChecklistItemsForFactory(Number(factoryId)) : []),
+    [factoryId]
+  );
+  // The task snapshot is authoritative; black/non-applicable cells in the
+  // catalogue and slots outside that snapshot are never rendered/submitted.
+  const areas = useMemo(
+    () => Array.from(new Set(items.flatMap(item => item.areas.filter(
+      itemArea => expectedSlots.has(slotKey(item.id, itemArea))
+    )))),
+    [items, expectedSlots]
+  );
+  const [area, setArea] = useState("");
+  const locked = saving || createEntry.isPending;
+  const guardFactoryChange = (value: string) => {
+    if (!savingRef.current && !createEntry.isPending) setFactoryId(value);
+  };
+  const guardAreaChange = (value: string) => {
+    if (!savingRef.current && !createEntry.isPending) setArea(value);
+  };
+
+  useEffect(() => {
+    const firstFactory = factories.find(factory => [1, 2, 3].includes(factory.id));
+    if (firstFactory && !factoryId && !savingRef.current)
+      setFactoryId(String(firstFactory.id));
+  }, [factories, factoryId, setFactoryId]);
+  useEffect(() => {
+    if (!savingRef.current && !areas.includes(area)) setArea(areas[0] ?? "");
+  }, [area, areas]);
+
+  const grouped = useMemo(
+    () => items.filter(item => item.areas.includes(area) && expectedSlots.has(slotKey(item.id, area))),
+    [area, items, expectedSlots]
+  );
+  const groupedBySection = useMemo(() => {
+    const sections = new Map<string, typeof grouped>();
+    grouped.forEach(item => {
+      const current = sections.get(item.section) ?? [];
+      current.push(item);
+      sections.set(item.section, current);
+    });
+    return Array.from(sections.entries());
+  }, [grouped]);
+  const resultFor = (itemId: string) => {
+    const key = slotKey(itemId, area);
+    return saved.has(key) ? saved.get(key)?.result : results[key];
+  };
+  const applicable = grouped.filter(item => resultFor(item.id) && resultFor(item.id) !== "N/A");
+  const conformity = applicable.length
+    ? Math.round((applicable.filter(item => resultFor(item.id) === "C").length / applicable.length) * 100)
+    : 0;
+  const remaining = grouped.filter(item => !saved.has(slotKey(item.id, area)));
+  const completedArea = grouped.length - remaining.length;
+  const expected = progress.data?.expected ?? 0;
+  const serverSaved = new Set(progress.data?.completed.map(point => slotKey(point.itemId, point.area)) ?? []);
+  const completedTotal = Math.min(expected, (progress.data?.completedCount ?? 0) +
+    Object.keys(localSaved).filter(key => expectedSlots.has(key) && !serverSaved.has(key)).length);
+  const coverage = expected ? Math.round(completedTotal / expected * 100) : 0;
+  const updateDraft = (key: string, changes: { result?: Result; notes?: string }) => {
+    if (savingRef.current || createEntry.isPending || saved.has(key)) return;
+    setDraft(current => current.scope !== scope ? current : {
+      ...current,
+      results: changes.result ? { ...current.results, [key]: changes.result } : current.results,
+      notes: changes.notes !== undefined ? { ...current.notes, [key]: changes.notes } : current.notes,
+    });
+  };
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    // A synchronous latch also blocks two submits within the same React tick.
+    if (savingRef.current || createEntry.isPending) return;
+    if (!factoryId) return toast.error("Selecione a fábrica.");
+    if (!taskId || !progress.data || progress.isLoading || progress.error || needsRefresh)
+      return toast.error("Atualize o progresso da tarefa antes de guardar.");
+    if (!remaining.length) return;
+    if (remaining.some(item => !results[slotKey(item.id, area)]))
+      return toast.error("Escolha C, NC ou N/A em todos os pontos por preencher desta área.");
+    if (remaining.some(item => results[slotKey(item.id, area)] === "NC" && !notes[slotKey(item.id, area)]?.trim()))
+      return toast.error("Inclua observações em todos os pontos NC.");
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError("");
+    const startedScope = scope;
+    try {
+      // Await each point: completion must see all previous persisted slots.
+      for (const item of remaining) {
+        if (latestScope.current !== startedScope)
+          throw new Error("A fábrica ou tarefa mudou. Os pontos já guardados foram preservados.");
+        const key = slotKey(item.id, area);
+        const result = results[key];
+        const pointNotes = notes[key]?.trim() || null;
+        await createEntry.mutateAsync({
+          module: "weekly_checklist",
+          plannedTaskId: taskId,
+          factoryId: Number(factoryId),
+          title: item.label,
+          area,
+          result,
+          notes: pointNotes || undefined,
+          payload: {
+            weeklyChecklistItemId: item.id,
+            weeklyChecklistSection: item.section,
+            weeklyFactoryId: Number(factoryId),
+          },
+          createNonconformity: result === "NC",
+          severity: "medium",
+        });
+        // Preserve confirmed successes immediately, even if the next save fails
+        // or a refetch has not yet caught up with the writes.
+        setDraft(current => current.scope !== startedScope ? current : {
+          ...current,
+          saved: { ...current.saved, [key]: { itemId: item.id, area, result, notes: pointNotes } },
+        });
+      }
+      if (latestScope.current === startedScope)
+        toast.success("Área guardada. A conclusão do Controlo Semanal depende de todos os pontos da fábrica.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Não foi possível guardar a área.";
+      if (latestScope.current === startedScope) {
+        setSaveError(`${message} Os pontos já guardados não serão reenviados. Retome os restantes.`);
+        setNeedsRefresh(true);
+      }
+      toast.error(message);
+    } finally {
+      try {
+        await utils.quality.weeklyChecklistProgress.invalidate(progressInput);
+        if (latestScope.current === startedScope) setNeedsRefresh(false);
+      } catch {
+        if (latestScope.current === startedScope) {
+          setNeedsRefresh(true);
+          setSaveError("Não foi possível atualizar o progresso. Atualize-o antes de retomar; os pontos já guardados foram preservados.");
+        }
+      }
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
+  return (
+    <ControlFactoryContext.Provider value={{ factories, factoryId, setFactoryId: guardFactoryChange }}>
+      <ControlOperationalDateContext.Provider value={{
+        ...operationalDateScope,
+        setDateKey: value => {
+          if (!savingRef.current && !createEntry.isPending) operationalDateScope.setDateKey(value);
+        },
+      }}>
+      <fieldset disabled={locked} className="min-w-0 space-y-5" aria-busy={saving}>
+      <ModuleHeader
+        label="Controlo Semanal"
+        description="Checklist semanal específica para a fábrica e área selecionadas, baseada no modelo Excel R-P8.3(08)."
+        icon={ClipboardCheck}
+        hideProgress
+      />
+      <form onSubmit={submit} className="space-y-5">
+        <Card className="border-0 panel-shadow">
+          <CardContent className="grid gap-4 p-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_220px] md:items-end">
+            <div className="space-y-2">
+              <Label htmlFor="weekly-factory">Fábrica</Label>
+              <Select value={factoryId} onValueChange={guardFactoryChange} disabled={locked}>
+                <SelectTrigger id="weekly-factory" aria-label="Fábrica do Controlo Semanal"><SelectValue placeholder="Selecione a fábrica" /></SelectTrigger>
+                <SelectContent>
+                  {factories.filter(factory => [1, 2, 3].includes(factory.id)).map(factory => (
+                    <SelectItem key={factory.id} value={String(factory.id)}>{factory.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="weekly-area">Área / zona</Label>
+              <Select value={area} onValueChange={guardAreaChange} disabled={locked || !areas.length}>
+                <SelectTrigger id="weekly-area" aria-label="Área / zona"><SelectValue placeholder="Selecione a área" /></SelectTrigger>
+                <SelectContent>{areas.map(item => <SelectItem key={item} value={item}>{item}</SelectItem>)}</SelectContent>
+              </Select>
+            </div>
+            <div>
+              <div className="mb-2 flex justify-between text-sm"><span>Conformidade</span><span className="font-mono-ui font-semibold">{conformity}%</span></div>
+              <Progress value={conformity} />
+              <p className="mt-1 text-xs text-muted-foreground">Os pontos NA não entram no cálculo.</p>
+            </div>
+          </CardContent>
+        </Card>
+        {progress.data && (
+          <Card className="border-0 panel-shadow">
+            <CardContent className="space-y-3 p-5" aria-live="polite">
+              <div className="flex flex-wrap justify-between gap-2 text-sm font-medium">
+                <span>Cobertura total da fábrica: {completedTotal} de {expected} pontos guardados ({coverage}%)</span>
+                <span>Cobertura da área: {completedArea} de {grouped.length} pontos guardados</span>
+              </div>
+              <Progress value={coverage} />
+              <p className="text-xs text-muted-foreground">Guardar esta área não conclui toda a fábrica. A cobertura inclui C, NC e N/A; a conformidade exclui N/A.</p>
+              <p className="text-xs text-muted-foreground">Os pontos guardados são apenas de consulta. Para os editar, utilize o histórico de resultados existente.</p>
+            </CardContent>
+          </Card>
+        )}
+        {saveError && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900">{saveError}</p>}
+        {!factoryId ? <p className="text-sm text-muted-foreground">Selecione a fábrica.</p>
+          : progress.isLoading ? <p role="status" className="text-sm text-muted-foreground">A carregar progresso do Controlo Semanal…</p>
+          : progress.error || needsRefresh ? (
+            <div role="alert" className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+              <p>Não foi possível confirmar o progresso. Atualize-o antes de guardar novos pontos.</p>
+              <Button type="button" variant="outline" onClick={async () => {
+                try {
+                  const refreshed = await progress.refetch({ throwOnError: true });
+                  if (!refreshed.error) setNeedsRefresh(false);
+                } catch { toast.error("Não foi possível atualizar o progresso."); }
+              }}>Atualizar progresso</Button>
+            </div>
+          ) : !taskId ? <p className="rounded-xl border border-dashed bg-slate-50 p-4 text-sm text-muted-foreground">Não existe uma tarefa semanal disponível para esta fábrica.</p>
+          : !grouped.length && <p className="rounded-xl border border-dashed bg-slate-50 p-4 text-sm text-muted-foreground">Não existem pontos aplicáveis nesta área.</p>}
+        {groupedBySection.map(([section, sectionItems]) => (
+          <div key={section} className="space-y-3">
+            <div className="rounded-xl bg-slate-900 px-4 py-3 text-sm font-semibold uppercase tracking-wide text-white">{section}</div>
+            {sectionItems.map((item, index) => {
+              const key = slotKey(item.id, area);
+              const registered = saved.get(key);
+              const result = results[key] ?? "";
+              return (
+                <Card key={key} className="border-0 panel-shadow" role="group" aria-label={item.label}>
+                  <CardContent className="space-y-4 p-5">
+                    <div className="flex gap-3"><span className="font-mono-ui rounded-lg bg-teal-50 px-2 py-1 text-xs font-semibold text-teal-700">{String(index + 1).padStart(2, "0")}</span><p className="font-medium">{item.label}</p></div>
+                    {registered ? (
+                      <div className="space-y-2 rounded-xl bg-slate-50 p-3">
+                        <div className="flex items-center gap-2"><ResultBadge value={registered.result} /><span className="text-sm font-medium text-slate-700">Ponto guardado</span></div>
+                        <p className="whitespace-pre-wrap text-sm text-slate-600">Observações: {registered.notes || "Sem observações."}</p>
+                      </div>
+                    ) : (
+                      <fieldset disabled={locked || Boolean(progress.error) || needsRefresh || !taskId} className="space-y-4">
+                        <ResultPicker value={result} onChange={value => updateDraft(key, { result: value })} />
+                        <div className="space-y-2">
+                          <Label htmlFor={`weekly-notes-${item.id}`}>Observações {result === "NC" ? "(obrigatórias)" : ""}</Label>
+                          <Textarea id={`weekly-notes-${item.id}`} value={notes[key] ?? ""}
+                            onChange={event => updateDraft(key, { notes: event.target.value })}
+                            required={result === "NC"} placeholder="Registe observações, evidências ou contexto relevante." />
+                        </div>
+                      </fieldset>
+                    )}
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </div>
+        ))}
+        {grouped.length > 0 && <Button className="w-full" size="lg" disabled={locked || !taskId || progress.isLoading || Boolean(progress.error) || needsRefresh || !remaining.length || remaining.some(item => !results[slotKey(item.id, area)] || (results[slotKey(item.id, area)] === "NC" && !notes[slotKey(item.id, area)]?.trim()))}>
+          {saving ? "A guardar área…" : !remaining.length ? "Área já guardada" : "Guardar área"}
+        </Button>}
+      </form>
+      </fieldset>
+      </ControlOperationalDateContext.Provider>
+    </ControlFactoryContext.Provider>
+  );
+}
+
 function MonthlyChecklistLegacy({ createEntry }: any) {
   const { factories, factoryId, setFactoryId } = useControlFactory();
   const { canManage } = useQualityAccess();
+  const { dateKey } = useControlOperationalDate();
+  const monthlyProgressInput = useMemo(
+    () => ({ date: dateFromOperationalDateKey(dateKey) }),
+    [dateKey]
+  );
   const monthlyFactories = factories.filter(factory =>
     [1, 2, 3].includes(factory.id)
   );
   const items = trpc.quality.listChecklistItems.useQuery(
     factoryId ? { factoryId: Number(factoryId) } : undefined
   );
-  const monthlyProgress = trpc.quality.monthlyChecklistProgress.useQuery();
+  const monthlyProgress = trpc.quality.monthlyChecklistProgress.useQuery(monthlyProgressInput);
   const initialize = trpc.quality.initializeChecklist.useMutation({
     onSuccess: () => {
       items.refetch();
@@ -6288,6 +6612,11 @@ function MonthlyChecklistLegacy({ createEntry }: any) {
 function MonthlyChecklistV2({ createEntry }: any) {
   const { factories, factoryId, setFactoryId } = useControlFactory();
   const { canManage } = useQualityAccess();
+  const { dateKey } = useControlOperationalDate();
+  const monthlyProgressInput = useMemo(
+    () => ({ date: dateFromOperationalDateKey(dateKey) }),
+    [dateKey]
+  );
   const monthlyFactories = factories.filter(factory =>
     [1, 2, 3].includes(factory.id)
   );
@@ -6295,7 +6624,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
     factoryId ? { factoryId: Number(factoryId) } : undefined
   );
   const checklistAreas = trpc.quality.listChecklistAreas.useQuery();
-  const monthlyProgress = trpc.quality.monthlyChecklistProgress.useQuery();
+  const monthlyProgress = trpc.quality.monthlyChecklistProgress.useQuery(monthlyProgressInput);
   const selectedFactoryProgress = monthlyProgress.data?.find(
     item => item.factoryId === Number(factoryId)
   );
@@ -6566,8 +6895,8 @@ function MonthlyChecklistV2({ createEntry }: any) {
                     className="mt-3 h-2"
                   />
                   <p className="mt-2 text-xs text-slate-300">
-                    {progress?.completed ?? 0} de {progress?.total ?? 0} Áreas/Zonas
-                    concluídas
+                    {progress?.completed ?? 0} de {progress?.total ?? 0} pontos registados
+                    {" · "}{progress?.completedAreas ?? 0} de {progress?.totalAreas ?? 0} Áreas/Zonas concluídas
                   </p>
                 </div>
               );
@@ -6579,7 +6908,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
             <div>
               <p className="text-sm font-semibold text-teal-950">Conclusão por Área/Zona</p>
               <p className="mt-1 max-w-2xl text-sm text-teal-900">
-                O preenchimento da fábrica selecionada só atinge 100% quando todas as Áreas/Zonas aplicáveis têm pelo menos uma verificação mensal registada.
+                O preenchimento da fábrica selecionada só atinge 100% quando todos os pontos mensais previstos em todas as Áreas/Zonas aplicáveis estão registados. Cada validação C, NC ou N/A conta como uma verificação efetuada.
               </p>
             </div>
             <div className="flex flex-wrap gap-2 text-sm">

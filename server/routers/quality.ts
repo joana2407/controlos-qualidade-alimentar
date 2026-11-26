@@ -79,6 +79,7 @@ import {
 import { getDispatchProfile } from "../../shared/dispatch-control";
 import { QUALITY_EXTERNAL_PANEL_KEYS, QUALITY_PANEL_KEYS, isQualityExternalPanelKey, isQualityPanelKey, type QualityExternalPanelKey, type QualityPanelKey } from "../../shared/quality-panel-access";
 import { lisbonCalendarDateToUtc, lisbonDateInputValue, lisbonDayBoundsUtc } from "../../shared/lisbon-time";
+import { weeklyChecklistItemsForFactory } from "../../shared/weekly-checklist";
 
 const qualityModuleSchema = z.enum(qualityModuleValues);
 const resultSchema = z.enum(resultValues);
@@ -240,6 +241,7 @@ const qualityModuleLabels: Record<string, string> = {
   sensory: "Controlo sensorial",
   shelf_life: "Shelf-life",
   monthly_checklist: "Checklist Mensal",
+  weekly_checklist: "Controlo Semanal",
   suggestion_boxes: "Caixas de sugestões",
   fragile_items: "Quebráveis",
   dispatch_control: "Controlo à expedição",
@@ -561,6 +563,11 @@ const REQUIRED_MODULE_FREQUENCIES = [
     module: "monthly_checklist",
     frequency: "monthly",
     title: "Checklist Mensal obrigatória",
+  },
+  {
+    module: "weekly_checklist",
+    frequency: "weekly",
+    title: "Controlo Semanal obrigatório",
   },
 ] as const;
 const MONTHLY_CHECKLIST_TEMPLATE = [
@@ -1029,6 +1036,42 @@ function incidenceOriginFrom(
 function coverageSlot(type: string, ...parts: Array<string | number>) {
   return JSON.stringify([type, ...parts]);
 }
+/** Planos diários mensais legados representam o mesmo ciclo por fábrica.
+ * Mantém-se a associação original dos registos. Nunca se partilha cobertura
+ * entre meses, fábricas ou tarefas de seguimento.
+ */
+export function coverageEntriesForPlannedTask<T extends {
+  module: string;
+  factoryId: number | null;
+  completedAt: Date;
+  payload?: unknown;
+}>(entries: T[], task: {
+  id: number;
+  module: (typeof qualityModuleValues)[number];
+  factoryId: number | null;
+  dueAt: Date;
+  area?: string;
+  sourceEntryId?: number | null;
+}) {
+  if (task.module !== "monthly_checklist" || task.area !== "Plano do Dia" || task.sourceEntryId)
+    return entries.filter(entry => entryMatchesPlannedTask(entry, task));
+  const month = localDateKey(new Date(task.dueAt)).slice(0, 7);
+  return entries.filter(entry => {
+    const payload = entryPayload(entry);
+    return !isDeletedControlEntry(entry) &&
+      entry.module === "monthly_checklist" &&
+      entry.factoryId === task.factoryId &&
+      entryOperationalDate(entry).slice(0, 7) === month &&
+      !(Number(payload.followUpTaskId) > 0 || Number(payload.sourceEntryId) > 0);
+  });
+}
+
+function weeklyChecklistSlots(factoryId: number | null) {
+  if (!factoryId) return [];
+  return weeklyChecklistItemsForFactory(factoryId).flatMap(item =>
+    item.areas.map(area => coverageSlot("weekly", item.id, area))
+  );
+}
 
 export function completedCoverageSlots(
   module: (typeof qualityModuleValues)[number],
@@ -1071,6 +1114,13 @@ export function completedCoverageSlots(
       if (typeof payload.checklistItemId === "number")
         completed.add(
           coverageSlot("monthly", payload.checklistItemId, entry.area)
+        );
+      return;
+    }
+    if (module === "weekly_checklist") {
+      if (typeof payload.weeklyChecklistItemId === "string" && entry.area)
+        completed.add(
+          coverageSlot("weekly", payload.weeklyChecklistItemId, entry.area)
         );
       return;
     }
@@ -1501,6 +1551,8 @@ export function buildPlannedCoverage(
         );
       });
   }
+  if (task.module === "weekly_checklist")
+    return weeklyChecklistSlots(task.factoryId);
   if (task.module === "food_defense")
     return Array.from({ length: FOOD_DEFENSE_EXPECTED_CRITERIA }, (_, index) =>
       coverageSlot("food_defense", `fd-${index + 1}`)
@@ -1548,6 +1600,8 @@ export function isHistoricalPlanTaskSatisfied(
     metalDetectorLines?: string[] | null;
     temperatureEquipmentIds?: string[] | null;
     plannedCoverage?: string[] | null;
+    area?: string;
+    sourceEntryId?: number | null;
   },
   entries: Array<{
     area: string;
@@ -1580,9 +1634,7 @@ export function isHistoricalPlanTaskSatisfied(
     status: string;
   }> = []
 ) {
-  const taskEntries = entries.filter(entry =>
-    entryMatchesPlannedTask(entry, task)
-  );
+  const taskEntries = coverageEntriesForPlannedTask(entries, task);
   if (Array.isArray(task.plannedCoverage) && task.plannedCoverage.length) {
     const completedSlots = completedCoverageSlots(task.module, taskEntries);
     const applicableCoverage = task.module === "fragile_items"
@@ -1612,6 +1664,11 @@ export function isHistoricalPlanTaskSatisfied(
       monthlyAreaAssignments,
       monthlyAreaRows
     );
+  if (task.module === "weekly_checklist") {
+    const expected = new Set(weeklyChecklistSlots(task.factoryId));
+    const completed = completedCoverageSlots("weekly_checklist", taskEntries);
+    return expected.size > 0 && Array.from(expected).every(slot => completed.has(slot));
+  }
   if (task.module === "food_defense")
     return foodDefenseTaskComplete(taskEntries);
   if (task.module === "fragile_items")
@@ -2245,6 +2302,34 @@ function plannedTaskCoverageSet(task: any) {
   );
 }
 
+export function coalesceMonthlyCycleTasks<T extends {
+  id: number; module: string; factoryId: number | null; dueAt: Date;
+  area: string; status: string; sourceEntryId?: number | null;
+  plannedCoverage?: string[] | null; assigneeProfileIds?: number[] | null;
+}>(tasks: T[], legacyCoverage?: (task: T) => string[]): T[] {
+  const cycles = new Map<string, T>();
+  const result: T[] = [];
+  for (const task of [...tasks].sort((a, b) => +new Date(a.dueAt) - +new Date(b.dueAt) || a.id - b.id)) {
+    if (task.module !== "monthly_checklist" || task.area !== "Plano do Dia" || task.sourceEntryId || task.status === "cancelled") {
+      result.push(task);
+      continue;
+    }
+    const key = `${task.factoryId}:${localDateKey(new Date(task.dueAt)).slice(0, 7)}`;
+    const existing = cycles.get(key);
+    const coverage = task.plannedCoverage?.length ? task.plannedCoverage : legacyCoverage?.(task);
+    if (!existing) {
+      const copy = { ...task, ...(coverage ? { plannedCoverage: [...coverage] } : {}) };
+      cycles.set(key, copy);
+      result.push(copy);
+    } else {
+      existing.plannedCoverage = Array.from(new Set([...(existing.plannedCoverage ?? []), ...(coverage ?? [])]));
+      existing.assigneeProfileIds = Array.from(new Set([...(existing.assigneeProfileIds ?? []), ...(task.assigneeProfileIds ?? [])]));
+      if (task.status === "pending") existing.status = "pending";
+    }
+  }
+  return result;
+}
+
 function isCoveredByCompletedEquivalentPlan(task: any, tasks: any[]) {
   const requestedCoverage = plannedTaskCoverageSet(task);
   if (!requestedCoverage.size) return false;
@@ -2736,6 +2821,7 @@ export const qualityRouter = router({
         { id: "sensory", label: "Controlo sensorial de produto acabado" },
         { id: "shelf_life", label: "Controlo de amostras em shelf-life" },
         { id: "monthly_checklist", label: "Checklist Mensal" },
+        { id: "weekly_checklist", label: "Controlo Semanal" },
         { id: "suggestion_boxes", label: "Verificação de caixas de sugestões" },
         { id: "fragile_items", label: "Verificação de quebráveis" },
         { id: "dispatch_control", label: "Controlo à expedição" },
@@ -3079,7 +3165,9 @@ export const qualityRouter = router({
         db.select().from(checklistAreas),
         db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
       ]);
-      return tasks
+      return coalesceMonthlyCycleTasks(tasks, task => buildPlannedCoverage(task, entries,
+        areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog,
+        monthlyAreaAssignments, monthlyAreaRows, fragileCatalog))
         .filter(task => {
           const assignedProfiles = Array.isArray(task.assigneeProfileIds)
             ? task.assigneeProfileIds
@@ -3468,9 +3556,7 @@ export const qualityRouter = router({
       const missingVerificationsForPlannedControl = (
         task: (typeof plannedControls)[number]
       ) => {
-        const taskEntries = entries.filter(entry =>
-          entryMatchesPlannedTask(entry, task)
-        );
+        const taskEntries = coverageEntriesForPlannedTask(entries, task);
         if (Array.isArray(task.plannedCoverage) && task.plannedCoverage.length) {
           const completedSlots = completedCoverageSlots(task.module, taskEntries);
           const missingSlots = task.plannedCoverage.filter(
@@ -3484,6 +3570,12 @@ export const qualityRouter = router({
                 : [],
             };
           const itemById = new Map(monthlyItems.map(item => [item.id, item]));
+          const weeklyItemById = new Map(
+            weeklyChecklistItemsForFactory(task.factoryId ?? 0).map(item => [
+              item.id,
+              item,
+            ])
+          );
           const fragileById = new Map(
             scopedFragileCatalog.map(item => [item.id, item])
           );
@@ -3505,6 +3597,10 @@ export const qualityRouter = router({
               return equipmentNameById[String(first)] ?? String(first);
             if (type === "monthly")
               return `${itemById.get(Number(first))?.label ?? "Ponto da checklist"} · ${second}`;
+            if (type === "weekly") {
+              const item = weeklyItemById.get(String(first));
+              return `${item?.label ?? `Ponto semanal ${String(first)}`} · ${second}`;
+            }
             if (type === "fragile")
               return fragileById.get(Number(first))?.name ?? `Ponto de Quebráveis ${first}`;
             return "Registo mínimo do controlo";
@@ -3681,7 +3777,9 @@ export const qualityRouter = router({
           ? { count: 0, labels: [] }
           : { count: 1, labels: ["Registo mínimo do controlo"] };
       };
-      const resolvedPending = businessTasks.filter(task =>
+      const resolvedPending = coalesceMonthlyCycleTasks(businessTasks, task =>
+        buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments,
+          factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog)).filter(task =>
         task.area === "Plano do Dia"
           ? !isPlannedControlCompleted(task)
           : task.status === "pending"
@@ -3834,63 +3932,47 @@ export const qualityRouter = router({
                 completedLines.has(line)
               ).length;
             } else if (module === "monthly_checklist") {
-              const activeItems = monthlyItems.filter(
-                item =>
-                  item.active === "true" &&
-                  (monthlyAssignments.some(
-                    assignment => assignment.checklistItemId === item.id
-                  )
-                    ? monthlyAssignments.some(
-                        assignment =>
-                          assignment.checklistItemId === item.id &&
-                          assignment.factoryId === factory.id
-                      )
-                    : true)
+              const expectedSlots = new Set(factoryControls.flatMap(task =>
+                task.plannedCoverage?.length ? task.plannedCoverage :
+                  buildPlannedCoverage(task, entries, areaCatalog, monthlyItems,
+                    monthlyAssignments, factoryCatalog, monthlyAreaAssignments,
+                    monthlyAreaRows, fragileCatalog)
+              ));
+              const completedSlots = completedCoverageSlots("monthly_checklist",
+                coverageEntriesForPlannedTask(entries, factoryControls[0]));
+              expected = expectedSlots.size;
+              completed = Array.from(expectedSlots).filter(slot => completedSlots.has(slot)).length;
+            } else if (module === "weekly_checklist") {
+              // O resumo semanal tem a mesma granularidade da tarefa: cada
+              // combinação ponto/área aplicável é um slot independente. Se a
+              // tarefa tiver uma fotografia de cobertura, essa fotografia
+              // prevalece sobre alterações posteriores do catálogo.
+              const explicitWeeklySlots = factoryControls.flatMap(task =>
+                Array.isArray(task.plannedCoverage)
+                  ? task.plannedCoverage.filter(slot => {
+                      try {
+                        const parsed = JSON.parse(slot);
+                        return Array.isArray(parsed) && parsed[0] === "weekly";
+                      } catch {
+                        return false;
+                      }
+                    })
+                  : []
               );
-              const currentMonthStart = new Date(
-                operationalDate.getFullYear(),
-                operationalDate.getMonth(),
-                1
+              const expectedWeeklySlots = Array.from(
+                new Set(
+                  explicitWeeklySlots.length
+                    ? explicitWeeklySlots
+                    : weeklyChecklistSlots(factory.id)
+                )
               );
-              const currentMonthEnd = new Date(
-                operationalDate.getFullYear(),
-                operationalDate.getMonth() + 1,
-                1
+              const completedWeeklySlots = completedCoverageSlots(
+                "weekly_checklist",
+                entries.filter(entry => factoryControls.some(task => entryMatchesPlannedTask(entry, task)))
               );
-              const activeAreaNames = new Map(
-                monthlyAreaRows
-                  .filter(area => area.active !== "false")
-                  .map(area => [area.id, area.name])
-              );
-              const expectedChecks = activeItems.flatMap(item => {
-                const areaNames = monthlyAreaAssignments
-                  .filter(assignment => assignment.checklistItemId === item.id)
-                  .map(assignment => activeAreaNames.get(assignment.checklistAreaId))
-                  .filter((area): area is string => Boolean(area));
-                return (areaNames.length ? areaNames : [item.area ?? "Geral"]).map(
-                  area => `${item.id}:${area}`
-                );
-              });
-              expected = expectedChecks.length;
-              const completedChecks = new Set(
-                scopedEntries
-                  .filter(
-                    entry =>
-                      entry.module === "monthly_checklist" &&
-                      entry.factoryId === factory.id &&
-                      entry.completedAt >= currentMonthStart &&
-                      entry.completedAt < currentMonthEnd
-                  )
-                  .map(entry => {
-                    const itemId = payloadFor(entry).checklistItemId;
-                    return typeof itemId === "number" && entry.area
-                      ? `${itemId}:${entry.area}`
-                      : null;
-                  })
-                  .filter((check): check is string => Boolean(check))
-              );
-              completed = expectedChecks.filter(check =>
-                completedChecks.has(check)
+              expected = expectedWeeklySlots.length;
+              completed = expectedWeeklySlots.filter(slot =>
+                completedWeeklySlots.has(slot)
               ).length;
             } else if (module === "temperature_controls") {
               const expectedEquipmentIds = Array.from(
@@ -4314,7 +4396,9 @@ export const qualityRouter = router({
         db.select().from(bphfInspectionEmployees).orderBy(bphfInspectionEmployees.name),
       ]);
       const profile = ctx.operatorProfile!;
-      return scopeToFactory(tasks, input?.factoryId)
+      return coalesceMonthlyCycleTasks(scopeToFactory(tasks, input?.factoryId), task =>
+        buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments,
+          factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog))
         .filter(task => {
           const assignees = Array.isArray(task.assigneeProfileIds)
             ? task.assigneeProfileIds
@@ -4799,6 +4883,25 @@ export const qualityRouter = router({
             ? temperatureFactories
             : selectedFactories
           ).forEach(factoryId => plannedControls.push({ module, factoryId }));
+      }
+      if (input.modules.includes("monthly_checklist")) {
+        const requestedMonths = selectedDates.map(date => localDateKey(date).slice(0, 7));
+        if (new Set(requestedMonths).size !== requestedMonths.length)
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "A Checklist Mensal só pode ser publicada uma vez por mês e fábrica. Selecione apenas uma data por mês para este controlo.",
+          });
+        const duplicateMonthly = existing.filter(task =>
+          task.module === "monthly_checklist" && task.area === "Plano do Dia" &&
+          !task.sourceEntryId && task.status !== "cancelled" &&
+          requestedMonths.includes(localDateKey(new Date(task.dueAt)).slice(0, 7)) &&
+          plannedControls.some(control => control.module === "monthly_checklist" && control.factoryId === task.factoryId)
+        );
+        if (duplicateMonthly.length)
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: `Já existe uma Checklist Mensal publicada neste ciclo: ${duplicateMonthly.map(task => `Fábrica ${task.factoryId} · ${localDateKey(new Date(task.dueAt)).slice(0, 7)}`).join("; ")}. Continue o preenchimento do plano existente; os pontos registados ao longo do mês são contabilizados nesse ciclo.`,
+          });
       }
       const plannedDateKeys = new Set(selectedDates.map(localDateKey));
       const existingPlans = existing.filter(
@@ -6058,6 +6161,32 @@ export const qualityRouter = router({
           code: "BAD_REQUEST",
           message: "Indique a justificação para a opção selecionada.",
         });
+      if (input.module === "weekly_checklist") {
+        const itemId = input.payload.weeklyChecklistItemId;
+        const item = weeklyChecklistItemsForFactory(input.factoryId ?? 0).find(item => item.id === itemId);
+        if (!input.result || !item || !item.areas.includes(input.area))
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione um ponto/área aplicável à fábrica e valide-o como C, NC ou N/A." });
+        const slot = coverageSlot("weekly", item.id, input.area);
+        if (authorization.task?.plannedCoverage?.length && !authorization.task.plannedCoverage.includes(slot))
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Este ponto/área não pertence à cobertura da tarefa semanal selecionada." });
+        const existingEntries = await db.select().from(controlEntries).orderBy(desc(controlEntries.completedAt));
+        const completed = completedCoverageSlots("weekly_checklist", existingEntries.filter(entry =>
+          authorization.task && entryMatchesPlannedTask(entry, authorization.task)
+        ));
+        if (completed.has(slot))
+          throw new TRPCError({ code: "CONFLICT", message: "Este ponto/área já foi registado nesta tarefa semanal. Utilize a edição do registo existente." });
+        input.payload = { ...input.payload, weeklyChecklistSection: item.section, weeklyFactoryId: item.factoryId };
+      }
+      if (
+        input.module === "weekly_checklist" &&
+        input.result === "NC" &&
+        !input.notes?.trim()
+      )
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            "Indique as observações da não conformidade antes de guardar o ponto semanal.",
+        });
       if (input.module === "fragile_items") {
         const fragileItemId = input.payload.fragileItemId;
         if (typeof fragileItemId === "number" && input.factoryId) {
@@ -6289,6 +6418,7 @@ export const qualityRouter = router({
           "suggestion_boxes",
           "fragile_items",
           "monthly_checklist",
+          "weekly_checklist",
           "food_defense",
         ].includes(input.module)
       ) {
@@ -6362,6 +6492,10 @@ export const qualityRouter = router({
             progressChecklistAreaAssignments,
             progressChecklistAreas
           );
+        } else if (input.module === "weekly_checklist") {
+          const expected = new Set(weeklyChecklistSlots(authorization.task!.factoryId));
+          const completed = completedCoverageSlots("weekly_checklist", taskEntriesForPlan);
+          plannedControlComplete = expected.size > 0 && Array.from(expected).every(slot => completed.has(slot));
         } else if (input.module === "food_defense") {
           plannedControlComplete = foodDefenseTaskComplete([
             ...taskEntriesForPlan,
@@ -9217,11 +9351,38 @@ export const qualityRouter = router({
       return { success: true };
     }),
 
-  monthlyChecklistProgress: qualitySessionProcedure.query(async () => {
+  weeklyChecklistProgress: qualitySessionProcedure
+    .input(z.object({ factoryId: z.number().int(), plannedTaskId: z.number().int().optional() }))
+    .query(async ({ input }) => {
+      const db = await requireDb();
+      const [tasks, entries] = await Promise.all([
+        db.select().from(controlTasks).orderBy(controlTasks.dueAt),
+        db.select().from(controlEntries).orderBy(desc(controlEntries.completedAt)),
+      ]);
+      const task = input.plannedTaskId ? tasks.find(task => task.id === input.plannedTaskId &&
+        task.module === "weekly_checklist" && task.factoryId === input.factoryId && task.area === "Plano do Dia") : null;
+      if (input.plannedTaskId && !task)
+        throw new TRPCError({ code: "NOT_FOUND", message: "A tarefa semanal não pertence à fábrica selecionada." });
+      const expectedSlots = Array.from(new Set(task?.plannedCoverage?.length ? task.plannedCoverage : weeklyChecklistSlots(input.factoryId)));
+      const relevant = task ? entries.filter(entry => entryMatchesPlannedTask(entry, task)) : [];
+      const completedSlots = completedCoverageSlots("weekly_checklist", relevant);
+      const latestBySlot = new Map<string, {itemId: string; area: string; result: (typeof resultValues)[number] | null; notes: string | null}>();
+      relevant.forEach(entry => {
+        const id = entryPayload(entry).weeklyChecklistItemId;
+        if (typeof id !== "string" || isDeletedControlEntry(entry)) return;
+        const slot = coverageSlot("weekly", id, entry.area);
+        if (!latestBySlot.has(slot) && expectedSlots.includes(slot))
+          latestBySlot.set(slot, { itemId: id, area: entry.area, result: entry.result, notes: entry.notes });
+      });
+      return { taskId: task?.id ?? null, expectedSlots, completed: Array.from(latestBySlot.values()),
+        expected: expectedSlots.length, completedCount: expectedSlots.filter(slot => completedSlots.has(slot)).length };
+    }),
+
+  monthlyChecklistProgress: qualitySessionProcedure
+    .input(z.object({ date: dateInput.optional() }).optional())
+    .query(async ({ input }) => {
     const db = await requireDb();
-    const now = new Date();
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const startOfNextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    const now = input?.date ?? new Date();
     const [
       items,
       factoryAssignments,
@@ -9229,6 +9390,7 @@ export const qualityRouter = router({
       areaRows,
       entries,
       monthlyFactories,
+      monthlyTasks,
     ] = await Promise.all([
       db.select().from(checklistItems),
       db.select().from(checklistItemFactories),
@@ -9239,13 +9401,16 @@ export const qualityRouter = router({
         .from(controlEntries)
         .where(eq(controlEntries.module, "monthly_checklist")),
       db.select().from(factories),
+      db.select().from(controlTasks),
     ]);
     const monthEntries = entries.filter(
       entry =>
-        entry.completedAt >= startOfMonth &&
-        entry.completedAt < startOfNextMonth
+        !isDeletedControlEntry(entry) &&
+        entry.module === "monthly_checklist" &&
+        !(Number(entryPayload(entry).followUpTaskId) > 0 || Number(entryPayload(entry).sourceEntryId) > 0) &&
+        entryOperationalDate(entry).slice(0, 7) === localDateKey(now).slice(0, 7)
     );
-    const areaNameById = new Map(areaRows.map(area => [area.id, area.name]));
+    const areaNameById = new Map(areaRows.filter(area => area.active !== "false").map(area => [area.id, area.name]));
     return monthlyFactories
       .filter(factory => [1, 2, 3].includes(factory.id))
       .map(factory => {
@@ -9257,7 +9422,7 @@ export const qualityRouter = router({
                 assignment.factoryId === factory.id
             ) && item.active === "true"
         );
-        const plannedChecks = Array.from(
+        const legacyPlannedChecks = Array.from(
           new Set(
             factoryItems.flatMap(item => {
               const itemAreaNames = areaAssignments
@@ -9270,6 +9435,15 @@ export const qualityRouter = router({
             })
           )
         );
+        const monthPlans = monthlyTasks.filter(task => task.module === "monthly_checklist" &&
+          task.area === "Plano do Dia" && !task.sourceEntryId && task.status !== "cancelled" &&
+          task.factoryId === factory.id && localDateKey(new Date(task.dueAt)).slice(0, 7) === localDateKey(now).slice(0, 7));
+        const plannedChecks = monthPlans.length ? Array.from(new Set(monthPlans.flatMap(task =>
+          task.plannedCoverage?.length ? task.plannedCoverage.flatMap(slot => {
+            try { const parsed = JSON.parse(slot); return parsed[0] === "monthly" ? [`${parsed[1]}:${parsed[2]}`] : []; }
+            catch { return []; }
+          }) : legacyPlannedChecks
+        ))) : legacyPlannedChecks;
         const completedChecks = new Set(
           monthEntries
             .filter(entry => entry.factoryId === factory.id)
@@ -9298,20 +9472,22 @@ export const qualityRouter = router({
               areaName,
               total: checks.length,
               completed,
-              minimumMet: completed > 0,
+              minimumMet: checks.length > 0 && completed === checks.length,
             };
           })
           .sort((left, right) =>
             left.areaName.localeCompare(right.areaName, "pt-PT")
           );
-        const completed = areaProgress.filter(area => area.minimumMet).length;
+        const completed = areaProgress.reduce((total, area) => total + area.completed, 0);
         return {
           factoryId: factory.id,
           factoryName: factory.name,
-          total: areaProgress.length,
+          total: plannedChecks.length,
           completed,
-          percentage: areaProgress.length
-            ? Math.round((completed / areaProgress.length) * 100)
+          totalAreas: areaProgress.length,
+          completedAreas: areaProgress.filter(area => area.minimumMet).length,
+          percentage: plannedChecks.length
+            ? Number(((completed / plannedChecks.length) * 100).toFixed(1))
             : 0,
           areas: areaProgress,
         };
@@ -10918,6 +11094,7 @@ export const qualityRouter = router({
     .input(
       z
         .object({
+          module: qualityModuleSchema.optional(),
           period: z.enum(["day", "week", "month", "custom"]).default("day"),
           referenceDate: dateInput.optional(),
           startDate: dateInput.optional(),
@@ -10972,12 +11149,14 @@ export const qualityRouter = router({
         );
       };
       const activeEntries = entries.filter(entry => !isDeletedEntry(entry));
+      const matchesModule = (item: { module: string }) => !input?.module || item.module === input.module;
       const entriesInPeriod = activeEntries.filter(entry =>
-        isWithinPeriod(entry.completedAt)
+        matchesModule(entry) && isWithinPeriod(entry.completedAt)
       );
-      const plannedTasks = tasks.filter(
-        task => task.status !== "cancelled" && isWithinPeriod(task.dueAt)
-      );
+      const plannedTasks = coalesceMonthlyCycleTasks(tasks.filter(
+        task => task.status !== "cancelled" && matchesModule(task) && isWithinPeriod(task.dueAt)
+      ), task => buildPlannedCoverage(task, activeEntries, areaCatalog, monthlyItems,
+        monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog));
       const analysedTasks = plannedTasks.map(task => ({
         ...task,
         // Na análise histórica, o estado concluído da tarefa é a fotografia
@@ -11042,7 +11221,7 @@ export const qualityRouter = router({
         };
       };
       const completionByControl = Array.from(
-        new Set(analysedTasks.map(task => task.module))
+        new Set([...analysedTasks.map(task => task.module), ...entriesInPeriod.map(entry => entry.module)])
       ).map(module => ({
         module,
         ...completionSummary(
@@ -11096,7 +11275,7 @@ export const qualityRouter = router({
             );
           }).length,
         }));
-      const ncsInPeriod = ncs.filter(nc => isWithinPeriod(nc.detectedAt));
+      const ncsInPeriod = ncs.filter(nc => matchesModule(nc) && isWithinPeriod(nc.detectedAt));
       const generatedEntryIds = new Set(
         generatedIncidenceEntries.map(entry => entry.id)
       );
@@ -11193,7 +11372,24 @@ export const qualityRouter = router({
           plannedTasks: dayTasks.length,
         };
       });
+      const resultsByFactory = [
+        ...factoryCatalog.map(factory => ({ id: factory.id as number | null, name: factory.name })),
+        ...(entriesInPeriod.some(entry => entry.factoryId === null) ? [{ id: null, name: "Sem fábrica atribuída" }] : []),
+      ].map(factory => {
+        const factoryEntries = entriesInPeriod.filter(entry => entry.factoryId === factory.id);
+        return {
+          factoryId: factory.id,
+          label: factory.name,
+          total: factoryEntries.length,
+          conforming: factoryEntries.filter(entry => entry.result === "C").length,
+          nonconforming: factoryEntries.filter(entry => entry.result === "NC").length,
+          notApplicable: factoryEntries.filter(entry => entry.result === "N/A").length,
+          conformity: calculateConformityRate(factoryEntries.map(entry => entry.result)),
+        };
+      });
       return {
+        module: input?.module ?? null,
+        resultsByFactory,
         period,
         periodStart,
         periodEnd,

@@ -84,6 +84,7 @@ const icons = {
   sensory: FlaskConical,
   shelf_life: HeartPulse,
   monthly_checklist: ListChecks,
+  weekly_checklist: ListChecks,
   suggestion_boxes: MessageSquareText,
   fragile_items: Boxes,
   dispatch_control: Truck,

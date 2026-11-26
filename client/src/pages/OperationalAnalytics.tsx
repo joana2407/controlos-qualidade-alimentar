@@ -3,7 +3,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
-import { moduleLabel } from "@/lib/quality";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { MODULES, moduleLabel, type QualityModule } from "@/lib/quality";
 import { trpc } from "@/lib/trpc";
 import {
   Activity,
@@ -34,6 +35,15 @@ import {
 } from "recharts";
 
 type Period = "day" | "week" | "month" | "custom";
+type FactoryResults = {
+  factoryId: number | null;
+  label: string;
+  total: number;
+  conforming: number;
+  nonconforming: number;
+  notApplicable: number;
+  conformity: number;
+};
 
 const PERIODS: Array<{ id: Exclude<Period, "custom">; label: string; shortLabel: string }> = [
   { id: "day", label: "Dia", shortLabel: "Diário" },
@@ -198,6 +208,7 @@ function DonutLegend({
 
 export default function OperationalAnalytics() {
   const [period, setPeriod] = useState<Period>("day");
+  const [selectedModule, setSelectedModule] = useState<QualityModule | "all">("all");
   const [referenceDate, setReferenceDate] = useState(() => localDateKey());
   const [startDate, setStartDate] = useState(() => localDateKey());
   const [endDate, setEndDate] = useState(() => localDateKey());
@@ -226,13 +237,16 @@ export default function OperationalAnalytics() {
       referenceDate: localDateFromKey(referenceDate),
       startDate: localDateFromKey(startDate),
       endDate: localDateFromKey(endDate),
+      ...(selectedModule === "all" ? {} : { module: selectedModule }),
     }),
-    [period, referenceDate, startDate, endDate]
+    [period, referenceDate, startDate, endDate, selectedModule]
   );
   const analytics = trpc.quality.operationalAnalytics.useQuery(queryInput);
   const data = analytics.data as any;
   const periodLabel = PERIODS.find(item => item.id === period)?.shortLabel ?? "Personalizado";
   const selectedPeriodLabel = analysisPeriodLabel(period, startDate, endDate);
+  const selectedModuleLabel = selectedModule === "all" ? "Todos os controlos" : moduleLabel(selectedModule);
+  const resultsByFactory: FactoryResults[] = data?.resultsByFactory ?? [];
   const completion = data?.completion;
   const completionDonut = completion
     ? [
@@ -316,10 +330,25 @@ export default function OperationalAnalytics() {
                 <Input aria-label="Data final da análise" type="date" min={startDate} value={endDate} onChange={event => updateEndDate(event.target.value)} className="mt-1.5 border-white/70 bg-white text-slate-950 shadow-sm" />
               </label>
             </div>
+            <div className="sm:col-span-3">
+              <label htmlFor="analytics-control-filter" className="block text-xs font-medium text-teal-100">
+                Controlo
+              </label>
+              <Select value={selectedModule} onValueChange={value => setSelectedModule(value as QualityModule | "all")}>
+                <SelectTrigger id="analytics-control-filter" aria-label="Filtrar por controlo" className="mt-1.5 w-full border-white/70 bg-white text-slate-950 shadow-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Todos os controlos</SelectItem>
+                  {MODULES.map(module => <SelectItem key={module.id} value={module.id}>{module.label}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
           </div>
         </div>
         <div className="relative mt-5 flex flex-wrap items-center gap-2 text-sm text-teal-50">
           <Badge className="border border-teal-200/30 bg-white/10 text-teal-50 hover:bg-white/10">{selectedPeriodLabel}</Badge>
+          <Badge className="border border-teal-200/30 bg-white/10 text-teal-50 hover:bg-white/10">{selectedModuleLabel}</Badge>
           <span>{formatDateRange(localDateFromKey(startDate), new Date(localDateFromKey(endDate).getTime() + 86_400_000))}</span>
         </div>
       </section>
@@ -360,6 +389,51 @@ export default function OperationalAnalytics() {
               </CardHeader>
               <CardContent className="space-y-4">
                 {activityByFactory.length ? activityByFactory.map((factory: any) => <div key={factory.factoryId ?? "shared"} className="rounded-xl border border-slate-100 bg-slate-50/50 p-4"><div className="flex items-center justify-between gap-4"><p className="font-medium text-slate-900">{factory.label}</p><Badge className={factory.rate === 100 ? "bg-emerald-100 text-emerald-800 hover:bg-emerald-100" : factory.rate > 0 ? "bg-amber-100 text-amber-900 hover:bg-amber-100" : "bg-slate-200 text-slate-700 hover:bg-slate-200"}>{factory.rate}%</Badge></div><Progress value={factory.rate} className="mt-3 h-2" /><p className="mt-2 text-xs text-muted-foreground">{factory.completed} concluído(s) · {factory.pending} por concluir · {factory.total} planeado(s)</p></div>) : <ChartEmpty text="Ainda não há fábricas ou controlos transversais com plano neste período." />}
+              </CardContent>
+            </Card>
+          </section>
+
+          <section aria-labelledby="selected-control-analysis">
+            <Card className="border-0 panel-shadow">
+              <CardHeader>
+                <CardTitle id="selected-control-analysis" className="flex items-center gap-2 text-lg"><ClipboardCheck className="h-5 w-5 text-teal-700" />Análise do controlo selecionado</CardTitle>
+                <CardDescription>{selectedModuleLabel} · {formatDateRange(data.periodStart, data.periodEnd)}. Resultados por fábrica, incluindo registos sem tarefa planeada associada.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-5">
+                <dl aria-label="Resumo dos resultados do controlo" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {[
+                    { label: "Registos", value: data.results.total, tone: "text-slate-900" },
+                    { label: "Conformes (C)", value: data.results.conforming, tone: "text-teal-700" },
+                    { label: "Não conformes (NC)", value: data.results.nonconforming, tone: "text-amber-700" },
+                    { label: "Não aplicáveis (N/A)", value: data.results.notApplicable, tone: "text-slate-600" },
+                  ].map(item => (
+                    <div key={item.label} className="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5">
+                      <dt className="text-xs text-muted-foreground">{item.label}</dt>
+                      <dd className={`font-mono-ui mt-1 text-2xl font-semibold ${item.tone}`}>{item.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <p className="text-xs leading-5 text-muted-foreground">NC indica um resultado não conforme do controlo, não uma NC formal gerada. A conformidade considera apenas C e NC; os N/A ficam excluídos.</p>
+                {resultsByFactory.length ? (
+                  <div className="grid gap-3 lg:grid-cols-2">
+                    {resultsByFactory.map(factory => (
+                      <article key={factory.factoryId ?? "shared"} aria-label={`Resultados de ${factory.label}`} className="rounded-xl border border-slate-100 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="font-medium text-slate-900">{factory.label}</h3>
+                          <Badge className="bg-teal-50 text-teal-800 hover:bg-teal-50">{factory.conforming + factory.nonconforming > 0 ? `${factory.conformity}% de conformidade` : "Sem resultados aplicáveis"}</Badge>
+                        </div>
+                        <dl className="mt-3 grid grid-cols-4 gap-2 text-center text-xs">
+                          {[
+                            { label: "Registos", value: factory.total, tone: "text-slate-900" },
+                            { label: "C", value: factory.conforming, tone: "text-teal-700" },
+                            { label: "NC", value: factory.nonconforming, tone: "text-amber-700" },
+                            { label: "N/A", value: factory.notApplicable, tone: "text-slate-600" },
+                          ].map(item => <div key={item.label}><dt className="text-muted-foreground">{item.label}</dt><dd className={`font-mono-ui mt-1 text-lg font-semibold ${item.tone}`}>{item.value}</dd></div>)}
+                        </dl>
+                      </article>
+                    ))}
+                  </div>
+                ) : <ChartEmpty text="Não existem resultados registados para o controlo e período selecionados." />}
               </CardContent>
             </Card>
           </section>

@@ -5,7 +5,8 @@ import { getDb } from "../db";
 import { storageGetSignedUrl, storagePut } from "../storage";
 import { invokeLLM } from "../_core/llm";
 import { notifyOwner } from "../_core/notification";
-import { completedCoverageSlots, entryMatchesPlannedTask, isCoveredByCombinedSameScopePlans, isHistoricalPlanTaskSatisfied, qualityRouter, reconcileFactoryCompletion, reconcilePendingQualityTasks, verificationHistoryKey } from "./quality";
+import { buildPlannedCoverage, coalesceMonthlyCycleTasks, completedCoverageSlots, entryMatchesPlannedTask, isCoveredByCombinedSameScopePlans, isHistoricalPlanTaskSatisfied, qualityRouter, reconcileFactoryCompletion, reconcilePendingQualityTasks, verificationHistoryKey } from "./quality";
+import { weeklyChecklistItemsForFactory } from "../../shared/weekly-checklist";
 
 vi.mock("../db", () => ({ getDb: vi.fn() }));
 vi.mock("../storage", () => ({ storagePut: vi.fn(), storageGetSignedUrl: vi.fn() }));
@@ -77,6 +78,51 @@ function createContext(operatorProfile: TrpcContext["operatorProfile"] = { id: 3
     res: {} as TrpcContext["res"],
   };
 }
+
+describe("catálogo e cobertura do Controlo Semanal", () => {
+  it("mantém as contagens esperadas por fábrica e exclui as células pretas", () => {
+    expect(weeklyChecklistItemsForFactory(1)).toHaveLength(20);
+    expect(weeklyChecklistItemsForFactory(2)).toHaveLength(20);
+    expect(weeklyChecklistItemsForFactory(3)).toHaveLength(21);
+    expect(weeklyChecklistItemsForFactory(1).reduce((total, item) => total + item.areas.length, 0)).toBe(66);
+    expect(weeklyChecklistItemsForFactory(2).reduce((total, item) => total + item.areas.length, 0)).toBe(40);
+    expect(weeklyChecklistItemsForFactory(3).reduce((total, item) => total + item.areas.length, 0)).toBe(50);
+    expect(weeklyChecklistItemsForFactory(1).find(item => item.id === "F1-03")?.areas).not.toContain("Armazém de Matéria-Prima T");
+  });
+
+  it("só conclui a tarefa quando todos os slots ponto/área estão registados, aceitando C, NC e N/A", () => {
+    const items = weeklyChecklistItemsForFactory(1);
+    const slots = items.flatMap(item => item.areas.map(area => JSON.stringify(["weekly", item.id, area])));
+    const task = {
+      id: 981,
+      module: "weekly_checklist" as const,
+      factoryId: 1,
+      dueAt: now,
+      plannedCoverage: slots,
+    };
+    const entries = items.flatMap((item, itemIndex) => item.areas.map((area, areaIndex) => ({
+      id: itemIndex * 100 + areaIndex,
+      module: "weekly_checklist",
+      factoryId: 1,
+      area,
+      result: areaIndex % 3 === 0 ? "C" : areaIndex % 3 === 1 ? "NC" : "N/A",
+      completedAt: now,
+      payload: { plannedTaskId: 981, weeklyChecklistItemId: item.id },
+    })));
+    expect(completedCoverageSlots("weekly_checklist", entries)).toHaveProperty("size", 66);
+    expect(isHistoricalPlanTaskSatisfied(task, entries, [])).toBe(true);
+    expect(isHistoricalPlanTaskSatisfied(task, entries.slice(0, -1), [])).toBe(false);
+  });
+
+  it("usa a fotografia plannedCoverage da tarefa e não reabre slots introduzidos depois no catálogo", () => {
+    const item = weeklyChecklistItemsForFactory(2)[0];
+    const area = item.areas[0];
+    const slot = JSON.stringify(["weekly", item.id, area]);
+    const task = { id: 982, module: "weekly_checklist" as const, factoryId: 2, dueAt: now, plannedCoverage: [slot] };
+    const entry = { id: 982, module: "weekly_checklist", factoryId: 2, area, completedAt: now, payload: { plannedTaskId: 982, weeklyChecklistItemId: item.id } };
+    expect(isHistoricalPlanTaskSatisfied(task, [entry], [])).toBe(true);
+  });
+});
 
 function mockDatabase() {
   const sourceFor = (table: unknown) => {
@@ -2824,11 +2870,11 @@ describe("procedimentos de qualidade por fábrica", () => {
       expect(listed.find(item => item.id === 301)?.areaNames).toEqual(["Geral", "Produção"]);
       const progress = await caller.monthlyChecklistProgress();
       expect(progress.find(item => item.factoryId === 1)).toMatchObject({
-        total: 2,
+        total: 3,
         completed: 1,
-        percentage: 50,
+        percentage: 33.3,
         areas: [
-          expect.objectContaining({ areaName: "Geral", minimumMet: true }),
+          expect.objectContaining({ areaName: "Geral", minimumMet: false }),
           expect.objectContaining({ areaName: "Produção", minimumMet: false }),
         ],
       });
@@ -4063,4 +4109,152 @@ describe("procedimentos de qualidade por fábrica", () => {
       entries.splice(entries.length - bphfEntries.length, bphfEntries.length);
     }
   });
+  it("partilha a cobertura mensal entre planos do mesmo ciclo, mantendo seguimentos, meses e fábricas separados", () => {
+    const task = { id: 880, module: "monthly_checklist" as const, factoryId: 1, area: "Plano do Dia", dueAt: now, plannedCoverage: [JSON.stringify(["monthly", 301, "Geral"])] };
+    const entry = { module: "monthly_checklist", factoryId: 1, area: "Geral", completedAt: now, payload: { plannedTaskId: 881, checklistItemId: 301, plannedDate: now.toISOString() } };
+    expect(isHistoricalPlanTaskSatisfied(task, [entry], [])).toBe(true);
+    expect(isHistoricalPlanTaskSatisfied({ ...task, sourceEntryId: 99 }, [entry], [])).toBe(false);
+    expect(isHistoricalPlanTaskSatisfied(task, [{ ...entry, factoryId: 2 }], [])).toBe(false);
+    expect(isHistoricalPlanTaskSatisfied(task, [{ ...entry, payload: { ...entry.payload, plannedDate: "2026-09-01T12:00:00Z" } }], [])).toBe(false);
+    expect(isHistoricalPlanTaskSatisfied(task, [{ ...entry, payload: { ...entry.payload, followUpTaskId: 99, sourceEntryId: 99 } }], [])).toBe(false);
+    expect(isHistoricalPlanTaskSatisfied(task, [{ ...entry, completedAt: new Date("2026-09-01T12:00:00Z") }], [])).toBe(true);
+  });
+
+  it("harmoniza o mês repartido por planos em todos os perfis e preserva um ponto mensal realmente em falta", async () => {
+    const length = entries.length;
+    const date1 = new Date("2026-08-12T12:00:00Z");
+    const date2 = new Date("2026-08-13T12:00:00Z");
+    const slots = [301, 302].map(id => JSON.stringify(["monthly", id, "Geral"]));
+    for (const factoryId of [1, 2, 3]) {
+      for (const [offset, date] of [date1, date2].entries())
+        tasks.push({ id: 8800 + factoryId * 10 + offset, factoryId, module: "monthly_checklist", area: "Plano do Dia", dueAt: date, completedAt: null, status: "pending", title: "Checklist Mensal", responsible: "Equipa", assigneeProfileIds: [1, 2, 3], plannedCoverage: slots } as any);
+      for (const [offset, itemId] of [301, 302].entries()) {
+        if (factoryId === 2 && itemId === 302) continue;
+        entries.push({ id: 9900 + factoryId * 10 + offset, factoryId, module: "monthly_checklist", area: "Geral", result: "C", completedAt: now, payload: { plannedTaskId: 8800 + factoryId * 10 + offset, plannedDate: (offset ? date2 : date1).toISOString(), checklistItemId: itemId } } as any);
+      }
+    }
+    try {
+      for (const profile of profileRows) {
+        const caller = qualityRouter.createCaller(createContext(profile as any));
+        const dashboard = await caller.dashboard({ date: date2 });
+        expect(dashboard.moduleProgressByFactory.monthly_checklist.map(item => [item.factoryId, item.expected, item.completed, item.percentage])).toEqual([[1, 2, 2, 100], [2, 2, 1, 50], [3, 2, 2, 100]]);
+        expect((await caller.pendingControlTasks({ module: "monthly_checklist", factoryId: 1 }))).toEqual([]);
+        expect((await caller.pendingControlTasks({ module: "monthly_checklist", factoryId: 2 }))).toHaveLength(1);
+        const monthly = await caller.operationalAnalytics({ period: "month", referenceDate: date2, module: "monthly_checklist" });
+        expect(monthly.completion).toMatchObject({ total: 3, completed: 2, pending: 1 });
+        expect(monthly.completionByControl).toHaveLength(1);
+      }
+    } finally { entries.splice(length); }
+  });
+
+  it("impede duplicar a Checklist Mensal noutra data do mesmo mês ou num pedido com duas datas desse mês", async () => {
+    const caller = qualityRouter.createCaller(createContext());
+    const nextDate = new Date("2026-08-17T12:00:00Z");
+    await expect(caller.publishDailyPlan({ dates: [now, nextDate], factoryIds: [1, 2, 3], assigneeProfileIds: [1, 2, 3], modules: ["monthly_checklist"] })).rejects.toMatchObject({ code: "CONFLICT" });
+    addPublishedControlTask("monthly_checklist", 1);
+    await expect(caller.publishDailyPlan({ date: nextDate, factoryIds: [1, 2, 3], assigneeProfileIds: [1, 2, 3], modules: ["monthly_checklist"] })).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(dbInserts).toHaveLength(0);
+  });
+
+  it("filtra todos os indicadores analíticos por controlo incluindo resultados sem tarefa", async () => {
+    const caller = qualityRouter.createCaller(createContext());
+    const data = await caller.operationalAnalytics({ period: "day", referenceDate: now, module: "metal_detectors" });
+    expect(data.module).toBe("metal_detectors");
+    expect(data.results.total).toBe(1);
+    expect(data.resultsByFactory.find(item => item.factoryId === 1)).toMatchObject({ total: 1, nonconforming: 1 });
+    expect(data.completion.total).toBe(1);
+    expect(data.completionByControl.every(item => item.module === "metal_detectors")).toBe(true);
+    expect(data.incidences.nonconformities.byStatus.find(item => item.status === "open")?.total).toBe(1);
+    const noTask = await caller.operationalAnalytics({ period: "day", referenceDate: now, module: "fragile_items" });
+    expect(noTask.completion.total).toBe(0);
+    expect(noTask.completionByControl).toEqual([expect.objectContaining({ module: "fragile_items", registrations: 1 })]);
+    expect((await caller.operationalAnalytics({ period: "day", referenceDate: now })).results.total).toBe(entries.length);
+  });
+
+  it("publica o Controlo Semanal apenas para F1 e F3 quando selecionadas", async () => {
+    const caller = qualityRouter.createCaller(createContext());
+    await caller.publishDailyPlan({ date: now, factoryIds: [1, 3], assigneeProfileIds: [1, 2, 3], modules: ["weekly_checklist"] });
+    const published = dbInserts.flatMap(value => Array.isArray(value) ? value : [value]);
+    expect(published.map(value => value.factoryId)).toEqual([1, 3]);
+    expect(published.map(value => (value.plannedCoverage as string[]).length)).toEqual([66, 50]);
+  });
+
+  it("valida C, NC e N/A semanais individualmente, cria incidência NC e só fecha após todos os slots", async () => {
+    const items = weeklyChecklistItemsForFactory(1);
+    const checks = items.slice(0, 3).map(item => ({ item, area: item.areas[0] }));
+    const plannedTaskId = 889;
+    tasks.push({ id: plannedTaskId, factoryId: 1, module: "weekly_checklist", area: "Plano do Dia", dueAt: now, completedAt: null, status: "pending", title: "Controlo Semanal", responsible: "Equipa", assigneeProfileIds: [1, 2, 3], plannedCoverage: checks.map(({ item, area }) => JSON.stringify(["weekly", item.id, area])) } as any);
+    const caller = qualityRouter.createCaller(createContext());
+    const length = entries.length;
+    persistInsertedControlEntries = true;
+    try {
+      const input = ({ item, area }: typeof checks[number], result: "C" | "NC" | "N/A", notes?: string) => ({ module: "weekly_checklist" as const, factoryId: 1, plannedTaskId, title: item.label, area, result, notes, payload: { weeklyChecklistItemId: item.id } });
+      await expect(caller.createEntry(input(checks[1], "NC", "   "))).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      expect(entries.length).toBe(length);
+      await caller.createEntry(input(checks[0], "C"));
+      expect(dbUpdates.some(value => value.status === "completed")).toBe(false);
+      await expect(caller.createEntry(input(checks[0], "C"))).rejects.toMatchObject({ code: "CONFLICT" });
+      expect((await caller.createEntry(input(checks[1], "NC", "Rede danificada"))).incidence).toBe(true);
+      expect(dbUpdates.some(value => value.status === "completed")).toBe(false);
+      await caller.createEntry(input(checks[2], "N/A"));
+      expect(entries.slice(length).map(entry => entry.result)).toEqual(["C", "NC", "N/A"]);
+      expect(entries.slice(length).every(entry => (entry.payload as any).plannedTaskId === plannedTaskId)).toBe(true);
+      expect(dbUpdates.some(value => value.status === "completed")).toBe(true);
+      expect(await caller.weeklyChecklistProgress({ factoryId: 1, plannedTaskId })).toMatchObject({ expected: 3, completedCount: 3 });
+    } finally { persistInsertedControlEntries = false; entries.splice(length); }
+  });
+
+  it("mede o mês operacional por todos os pontos, aceita retroativos e exclui eliminados e seguimentos", async () => {
+    const length = entries.length;
+    const slots = [301, 302].map(id => JSON.stringify(["monthly", id, "Geral"]));
+    tasks.push({ id: 8890, factoryId: 1, module: "monthly_checklist", area: "Plano do Dia", dueAt: now, completedAt: null, status: "pending", title: "Checklist Mensal", responsible: "Equipa", assigneeProfileIds: [1, 2, 3], plannedCoverage: slots } as any);
+    const base = { module: "monthly_checklist", factoryId: 1, area: "Geral", result: "C", completedAt: new Date("2026-09-20T12:00:00Z") };
+    entries.push(
+      { ...base, id: 88901, payload: { plannedTaskId: 8890, plannedDate: now.toISOString(), checklistItemId: 301 } },
+      { ...base, id: 88902, payload: { plannedDate: now.toISOString(), checklistItemId: 302, recordLifecycle: { status: "deleted" } } },
+      { ...base, id: 88903, payload: { plannedDate: now.toISOString(), checklistItemId: 302, followUpTaskId: 8899, sourceEntryId: 88 } },
+      { ...base, id: 88904, payload: { plannedDate: "2026-09-01T12:00:00Z", checklistItemId: 302 } },
+      { ...base, id: 88905, factoryId: 2, payload: { plannedDate: now.toISOString(), checklistItemId: 302 } }
+    );
+    try {
+      const caller = qualityRouter.createCaller(createContext());
+      const progress = (await caller.monthlyChecklistProgress({ date: now })).find(item => item.factoryId === 1);
+      expect(progress).toMatchObject({ total: 2, completed: 1, percentage: 50, completedAreas: 0, totalAreas: 1 });
+      expect(progress?.areas).toEqual([{ areaName: "Geral", total: 2, completed: 1, minimumMet: false }]);
+      expect((await caller.monthlyChecklistProgress({ date: new Date("2026-07-14T12:00:00Z") })).find(item => item.factoryId === 1)?.percentage).toBe(0);
+      entries.push({ ...base, id: 88906, result: "N/A", payload: { plannedTaskId: 8890, plannedDate: now.toISOString(), checklistItemId: 302 } });
+      expect((await caller.monthlyChecklistProgress({ date: now })).find(item => item.factoryId === 1)).toMatchObject({ total: 2, completed: 2, percentage: 100, completedAreas: 1 });
+    } finally { entries.splice(length); }
+  });
+
+  it("preserva todos os pontos de um plano mensal legado ao agrupá-lo com uma fotografia parcial", async () => {
+    const slot = JSON.stringify(["monthly", 301, "Geral"]);
+    const fullSlots = [301, 302].map(id => JSON.stringify(["monthly", id, "Geral"]));
+    const base = { factoryId: 1, module: "monthly_checklist" as const, area: "Plano do Dia", dueAt: new Date("2026-08-12T12:00:00Z"), completedAt: null, status: "pending", title: "Checklist Mensal", responsible: "Equipa", assigneeProfileIds: [1, 2, 3] };
+    const partial = { ...base, id: 8891, plannedCoverage: [slot] };
+    const legacy = { ...base, id: 8892 };
+    tasks.push(partial, legacy);
+    const length = entries.length;
+    entries.push({ id: 88910, factoryId: 1, module: "monthly_checklist", area: "Geral", result: "C", completedAt: now, payload: { plannedTaskId: 8891, plannedDate: now.toISOString(), checklistItemId: 301 } });
+    try {
+      const grouped = coalesceMonthlyCycleTasks([partial, legacy], task => buildPlannedCoverage(task, entries, areaRows, monthlyRows, monthlyAssignments, factoryRows, monthlyAreaAssignments, monthlyAreaRows, fragile as any));
+      expect(grouped).toHaveLength(1);
+      expect(grouped[0].plannedCoverage).toEqual(fullSlots);
+      expect(partial.plannedCoverage).toEqual([slot]);
+      const caller = qualityRouter.createCaller(createContext());
+      expect(await caller.pendingControlTasks({ module: "monthly_checklist", factoryId: 1 })).toHaveLength(1);
+      expect((await caller.monthlyChecklistProgress({ date: now })).find(item => item.factoryId === 1)).toMatchObject({ total: 2, completed: 1, percentage: 50 });
+    } finally { entries.splice(length); }
+  });
+
+  it("rejeita um slot semanal preto, um ponto de outra fábrica e uma validação em falta", async () => {
+    addPublishedControlTask("weekly_checklist", 1);
+    const caller = qualityRouter.createCaller(createContext());
+    const base = { module: "weekly_checklist" as const, factoryId: 1, title: "Controlo Semanal", area: "Armazém de Matéria-Prima T", result: "C" as const };
+    await expect(caller.createEntry({ ...base, payload: { weeklyChecklistItemId: "F1-03" } })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller.createEntry({ ...base, payload: { weeklyChecklistItemId: "F2-01" } })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller.createEntry({ ...base, result: undefined, payload: { weeklyChecklistItemId: "F1-01" } })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(dbInserts).toHaveLength(0);
+  });
+
 });
