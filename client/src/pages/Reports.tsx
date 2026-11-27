@@ -295,6 +295,7 @@ function humanLabel(value: string): string {
     evidencePhotos: "Fotografias de evidência",
     occurredOn: "Data de ocorrência",
     registeredAheadOfPlannedDate: "Controlo antecipado",
+    weeklyChecklistLabel: "Ponto de verificação (texto completo)",
   }[value];
   return (
     translated ??

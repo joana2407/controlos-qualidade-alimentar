@@ -80,6 +80,7 @@ import { getDispatchProfile } from "../../shared/dispatch-control";
 import { QUALITY_EXTERNAL_PANEL_KEYS, QUALITY_PANEL_KEYS, isQualityExternalPanelKey, isQualityPanelKey, type QualityExternalPanelKey, type QualityPanelKey } from "../../shared/quality-panel-access";
 import { lisbonCalendarDateToUtc, lisbonDateInputValue, lisbonDayBoundsUtc } from "../../shared/lisbon-time";
 import { weeklyChecklistAreaCounts, weeklyChecklistItemsForFactory } from "../../shared/weekly-checklist";
+import { createControlEntryInput } from "../control-entry.input";
 
 const qualityModuleSchema = z.enum(qualityModuleValues);
 const resultSchema = z.enum(resultValues);
@@ -6098,28 +6099,7 @@ export const qualityRouter = router({
     }),
 
   createEntry: qualityOperatorProcedure
-    .input(
-      z.object({
-        module: qualityModuleSchema,
-        title: z.string().min(2).max(180),
-        area: z.string().min(2).max(120),
-        factoryId: z.number().int().optional(),
-        result: resultSchema.optional(),
-        notes: z.string().max(3000).optional(),
-        payload: z.record(z.string(), z.unknown()).default({}),
-        performedAt: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
-          .optional(),
-        retroactiveReason: retroactiveReasonSchema.optional(),
-        retroactiveJustification: z.string().trim().max(1500).optional(),
-        plannedTaskId: z.number().int().optional(),
-        createNonconformity: z.boolean().default(false),
-        severity: z
-          .enum(["critical", "high", "medium", "low"])
-          .default("medium"),
-      })
-    )
+    .input(createControlEntryInput)
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
       const authorization = await requireControlAuthorization(db, {

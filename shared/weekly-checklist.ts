@@ -726,6 +726,18 @@ export function weeklyChecklistItemsForFactory(factoryId: number) {
   return WEEKLY_CHECKLIST_ITEMS.filter(item => item.factoryId === factoryId);
 }
 
+/** A descrição integral pertence ao payload; títulos têm o limite SQL de 180.
+ * Referências longas usam uma identificação legível e estável, sem cortar texto.
+ */
+export function weeklyChecklistEntryFields(item: { id: string; section: string; label: string }) {
+  return {
+    title: item.label.length <= 180
+      ? item.label
+      : `Controlo Semanal · ${item.id} — ${item.section}`,
+    weeklyChecklistLabel: item.label,
+  };
+}
+
 /** Progresso das áreas incluídas no snapshot, pela ordem do catálogo da fábrica.
  * completedSlots deve conter apenas slots persistidos, independentemente de
  * serem C, NC ou N/A; resultados e rascunhos não são inspecionados aqui.

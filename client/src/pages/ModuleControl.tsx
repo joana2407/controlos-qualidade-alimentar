@@ -80,7 +80,8 @@ import { trpc } from "@/lib/trpc";
 import { useQualityAccess } from "@/contexts/QualityAccessContext";
 import { FragileOperationsPanel } from "@/components/quality/FragileOperationsPanel";
 import { DISPATCH_CONTROL_CATALOG } from "@shared/dispatch-control";
-import { weeklyChecklistAreaProgress, weeklyChecklistItemsForFactory } from "@shared/weekly-checklist";
+import { weeklyChecklistAreaProgress, weeklyChecklistEntryFields, weeklyChecklistItemsForFactory } from "@shared/weekly-checklist";
+import { weeklyChecklistSaveErrorMessage } from "@/lib/weeklyChecklistErrors";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -273,6 +274,7 @@ function dailyResultContext(entry: DailyControlEntry) {
   textValue("referenceImageUrl", "Imagem de referência");
   textValue("orderNumber", "Encomenda");
   textValue("customer", "Cliente");
+  textValue("weeklyChecklistLabel", "Ponto de verificação");
   const verificationSummary = payload.verificationSummary;
   if (verificationSummary && typeof verificationSummary === "object") {
     const { verified, notVerified } = verificationSummary as {
@@ -6156,16 +6158,18 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
         const key = slotKey(item.id, area);
         const result = results[key];
         const pointNotes = notes[key]?.trim() || null;
+        const entryFields = weeklyChecklistEntryFields(item);
         await createEntry.mutateAsync({
           module: "weekly_checklist",
           plannedTaskId: taskId,
           factoryId: Number(factoryId),
-          title: item.label,
+          title: entryFields.title,
           area,
           result,
           notes: pointNotes || undefined,
           payload: {
             weeklyChecklistItemId: item.id,
+            weeklyChecklistLabel: entryFields.weeklyChecklistLabel,
             weeklyChecklistSection: item.section,
             weeklyFactoryId: Number(factoryId),
           },
@@ -6182,7 +6186,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
       if (latestScope.current === startedScope)
         toast.success("Área guardada. A conclusão do Controlo Semanal depende de todos os pontos da fábrica.");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Não foi possível guardar a área.";
+      const message = weeklyChecklistSaveErrorMessage(error);
       if (latestScope.current === startedScope) {
         setSaveError(`${message} Os pontos já guardados não serão reenviados. Retome os restantes.`);
         setNeedsRefresh(true);

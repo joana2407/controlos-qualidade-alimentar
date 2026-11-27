@@ -2,7 +2,9 @@
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { weeklyChecklistAreaCounts, weeklyChecklistItemsForFactory } from "../shared/weekly-checklist";
+import { createControlEntryInput } from "./control-entry.input";
 
 type Result = "C" | "NC" | "N/A";
 type Point = { itemId: string; area: string; result: Result | null; notes: string | null };
@@ -83,6 +85,12 @@ vi.mock("@/lib/trpc", async () => {
 import { ControlFactoryContext, ModuleProgressContext, WeeklyChecklist } from "../client/src/pages/ModuleControl";
 
 const slot = (itemId: string, area: string) => JSON.stringify(["weekly", itemId, area]);
+// Mirror the title transport limit independently of the production helper.
+// Canonical weekly labels remain complete in the payload, even above 180 chars.
+const weeklyEntryTransport = z.object({
+  title: z.string().max(180),
+  payload: z.object({ weeklyChecklistLabel: z.string() }).passthrough(),
+}).passthrough();
 function publish() {
   mocks.version += 1;
   mocks.listeners.forEach(listener => listener());
@@ -279,6 +287,129 @@ describe("Controlo Semanal — fluxo UI por ponto/área", () => {
     expect(screen.getByText(/Cobertura total da fábrica: 4 de 4/)).toBeTruthy();
     expect(screen.getByText(/Cobertura da área: 4 de 4/)).toBeTruthy();
     expect(mocks.success).toHaveBeenCalledWith(expect.stringMatching(/^Área guardada/));
+  });
+
+  it.each([
+    [1, "C"], [2, "N/A"], [3, "C"],
+  ] as const)("F%s: guarda os pontos reais 13/15 com título <=180 e texto canónico completo", async (factoryId, firstResult) => {
+    const items = weeklyChecklistItemsForFactory(factoryId);
+    const item13 = items.find(item => item.id === `F${factoryId}-13`)!;
+    const item15 = items.find(item => item.id === `F${factoryId}-15`)!;
+    const area13 = item13.areas[0];
+    const area15 = item15.areas.includes(area13) ? area13 : item15.areas[0];
+    expect(item13.label.length).toBe(196);
+    expect(item15.label.length).toBe(186);
+    expect(item15.areas).toContain(area15);
+    const points = [
+      { item: item13, area: area13, result: firstResult, notes: `Nota do ponto 13 da fábrica ${factoryId}` },
+      { item: item15, area: area15, result: "NC" as const, notes: `Desvio NC do ponto 15 da fábrica ${factoryId}` },
+    ];
+    const areas = Array.from(new Set(points.map(point => point.area)));
+    mocks.progress.set(factoryId, progressFor(factoryId, points.map(point => slot(point.item.id, point.area))));
+    const mutateAsync = vi.fn(async input => {
+      weeklyEntryTransport.parse(input); // throws a real ZodError if title exceeds 180
+      expect(createControlEntryInput.parse(input)).toMatchObject(input);
+      persist(input);
+    });
+    mount(factoryId, mutateAsync);
+    expectFactoryAreaCounts(factoryId, areas.length, 0, areas.length);
+
+    for (const area of areas) {
+      setArea(area);
+      const areaPoints = points.filter(point => point.area === area);
+      for (const point of areaPoints) {
+        expect(within(card(point.item.id)).getByText(point.item.label)).toBeTruthy();
+        choose(point.item.id, point.result, `  ${point.notes}  `);
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Guardar área" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Área já guardada" })).toBeTruthy());
+      expect(screen.getByText(new RegExp(`Cobertura da área: ${areaPoints.length} de ${areaPoints.length}`))).toBeTruthy();
+      expectAreaState(area, "completed", areaPoints.length, areaPoints.length, areaPoints.filter(point => point.result === "NC").length);
+      for (const point of areaPoints) {
+        const saved = within(card(point.item.id));
+        expect(saved.getByText(point.item.label)).toBeTruthy();
+        expect(saved.getByText(`Observações: ${point.notes}`)).toBeTruthy();
+        expect(saved.getByText("Ponto guardado")).toBeTruthy();
+        expect(saved.queryByRole("textbox")).toBeNull();
+      }
+    }
+
+    expect(mutateAsync).toHaveBeenCalledTimes(2);
+    for (const point of points) {
+      const input = mutateAsync.mock.calls.find(([input]) => input.payload.weeklyChecklistItemId === point.item.id)![0];
+      expect(input.title.length).toBeLessThanOrEqual(180);
+      expect(input).toMatchObject({
+        module: "weekly_checklist", plannedTaskId: 700 + factoryId, factoryId,
+        title: `Controlo Semanal · ${point.item.id} — ${point.item.section}`,
+        area: point.area, result: point.result, notes: point.notes,
+        createNonconformity: point.result === "NC",
+        payload: {
+          weeklyChecklistItemId: point.item.id, weeklyChecklistSection: point.item.section,
+          weeklyFactoryId: factoryId, weeklyChecklistLabel: point.item.label,
+        },
+      });
+    }
+    expect(mocks.progress.get(factoryId)!.completed).toEqual(points.map(point => ({
+      itemId: point.item.id, area: point.area, result: point.result, notes: point.notes,
+    })));
+    expect(mocks.progress.get(factoryId)!.completedCount).toBe(2);
+    expect(screen.getByText(/Cobertura total da fábrica: 2 de 2/)).toBeTruthy();
+    expectFactoryAreaCounts(factoryId, areas.length, areas.length, 0);
+    expect(mocks.success).toHaveBeenCalledTimes(areas.length);
+    expect(mocks.error).not.toHaveBeenCalled();
+  });
+
+  it("retoma o ponto longo 15 após falha parcial sem reenviar o ponto longo 13 guardado", async () => {
+    const factoryId = 2;
+    const items = weeklyChecklistItemsForFactory(factoryId);
+    const item13 = items.find(item => item.id === "F2-13")!;
+    const item15 = items.find(item => item.id === "F2-15")!;
+    const area = item13.areas[0];
+    expect(item13.label.length).toBeGreaterThan(180);
+    expect(item15.label.length).toBeGreaterThan(180);
+    expect(item15.areas).toContain(area);
+    mocks.progress.set(factoryId, progressFor(factoryId, [slot(item13.id, area), slot(item15.id, area)]));
+    let failNextPoint15 = true;
+    const mutateAsync = vi.fn(async input => {
+      weeklyEntryTransport.parse(input);
+      expect(createControlEntryInput.parse(input)).toMatchObject(input);
+      if (input.payload.weeklyChecklistItemId === item15.id && failNextPoint15) {
+        failNextPoint15 = false;
+        throw new Error("Falha simulada no ponto longo 15");
+      }
+      persist(input);
+    });
+    mount(factoryId, mutateAsync);
+    setArea(area);
+    choose(item13.id, "C");
+    choose(item15.id, "NC", "  Nota NC longa preservada na retoma  ");
+    fireEvent.click(screen.getByRole("button", { name: "Guardar área" }));
+    await waitFor(() => expect(mocks.invalidate).toHaveBeenCalledTimes(1));
+    expect(mocks.error).toHaveBeenCalledWith("Falha simulada no ponto longo 15");
+    expect(screen.getByRole("alert").textContent).toContain("Os pontos já guardados não serão reenviados");
+    expect(screen.getByText(/Cobertura total da fábrica: 1 de 2/)).toBeTruthy();
+    expect(within(card(item13.id)).getByText(item13.label)).toBeTruthy();
+    expect(within(card(item13.id)).getByText("Ponto guardado")).toBeTruthy();
+    expect(within(card(item13.id)).queryByRole("button", { name: "C" })).toBeNull();
+    expect(within(card(item15.id)).getByText(item15.label)).toBeTruthy();
+    expect((within(card(item15.id)).getByRole("textbox") as HTMLTextAreaElement).value).toBe("  Nota NC longa preservada na retoma  ");
+    expectAreaState(area, "pending", 1, 2, 1);
+    fireEvent.click(screen.getByRole("button", { name: "Guardar área" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Área já guardada" })).toBeTruthy());
+    expect(mutateAsync.mock.calls.map(([input]) => input.payload.weeklyChecklistItemId)).toEqual([item13.id, item15.id, item15.id]);
+    for (const [input] of mutateAsync.mock.calls) {
+      const item = input.payload.weeklyChecklistItemId === item13.id ? item13 : item15;
+      expect(input.title).toBe(`Controlo Semanal · ${item.id} — ${item.section}`);
+      expect(input.title.length).toBeLessThanOrEqual(180);
+      expect(input.payload.weeklyChecklistLabel).toBe(item.label);
+    }
+    expect(mutateAsync.mock.calls[2][0]).toMatchObject({ result: "NC", notes: "Nota NC longa preservada na retoma", createNonconformity: true });
+    expect(mocks.progress.get(factoryId)!.completed.map(point => point.itemId)).toEqual([item13.id, item15.id]);
+    expect(mocks.progress.get(factoryId)!.completedCount).toBe(2);
+    expect(within(card(item15.id)).getByText("Observações: Nota NC longa preservada na retoma")).toBeTruthy();
+    expect(screen.getByText(/Cobertura total da fábrica: 2 de 2/)).toBeTruthy();
+    expectAreaState(area, "completed", 2, 2, 1);
+    expectFactoryAreaCounts(factoryId, 1, 1, 0);
   });
 
   it("trocar área não reutiliza resultado ou nota do mesmo item; voltar preserva o rascunho da área", () => {
