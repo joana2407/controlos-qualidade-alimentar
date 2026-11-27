@@ -7,7 +7,6 @@ import { MODULES, type QualityModule } from "../client/src/lib/quality";
 
 type AnalyticsInput = {
   period: string;
-  referenceDate: Date;
   startDate: Date;
   endDate: Date;
   module?: QualityModule;
@@ -146,8 +145,8 @@ describe("painel analítico — filtro e análise por controlo", () => {
   it("envia o controlo selecionado na consulta e limpa-o sem perder o intervalo", async () => {
     const user = userEvent.setup();
     render(<OperationalAnalytics />);
-    fireEvent.change(screen.getByLabelText("Data de referência da análise"), { target: { value: "2026-09-03" } });
-    fireEvent.click(screen.getByRole("button", { name: "Semana" }));
+    fireEvent.change(screen.getByLabelText("Data inicial da análise"), { target: { value: "2026-08-31" } });
+    fireEvent.change(screen.getByLabelText("Data final da análise"), { target: { value: "2026-09-06" } });
     const previousInput = analyticsInputs.at(-1)!;
 
     await selectControl(user, "Controlo sensorial de produto acabado");
@@ -167,7 +166,9 @@ describe("painel analítico — filtro e análise por controlo", () => {
     expect(screen.getByText("Equipa geral")).toBeTruthy();
     expect(screen.queryByText("Técnica sensorial")).toBeNull();
     expect(screen.getByText("15 registos conformes no período")).toBeTruthy();
-    expect(screen.getByText("Semana ISO 36 · 2026")).toBeTruthy();
+    expect(screen.getByText("Intervalo personalizado")).toBeTruthy();
+    expect(analyticsInputs.at(-1)).toMatchObject({ period: "custom" });
+    expect(analyticsInputs.at(-1)).not.toHaveProperty("referenceDate");
   });
 
   it("apresenta C, NC e N/A por fábrica mesmo sem tarefas planeadas", async () => {

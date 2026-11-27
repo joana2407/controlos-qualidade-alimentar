@@ -2,6 +2,7 @@
 import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { lisbonDateInputValue } from "../shared/lisbon-time";
 
 vi.stubGlobal("ResizeObserver", class {
   observe() {}
@@ -9,13 +10,13 @@ vi.stubGlobal("ResizeObserver", class {
   disconnect() {}
 });
 
-const analyticsInputs = vi.hoisted(() => [] as Array<{ period: string; referenceDate: Date; startDate: Date; endDate: Date }>);
+const analyticsInputs = vi.hoisted(() => [] as Array<{ period: string; startDate: Date; endDate: Date }>);
 
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     quality: {
       operationalAnalytics: {
-        useQuery: (input: { period: string; referenceDate: Date; startDate: Date; endDate: Date }) => {
+        useQuery: (input: { period: string; startDate: Date; endDate: Date }) => {
           analyticsInputs.push(input);
           return {
             isLoading: false,
@@ -85,6 +86,7 @@ describe("painel de análise operacional", () => {
   afterEach(() => {
     cleanup();
     analyticsInputs.length = 0;
+    vi.useRealTimers();
   });
 
   it("apresenta os indicadores e as análises pedidas para o período", () => {
@@ -105,20 +107,23 @@ describe("painel de análise operacional", () => {
     expect(
       screen.getByText(/O vermelho fica reservado às NC formais geradas a partir de incidências/i)
     ).toBeTruthy();
-    expect(analyticsInputs[0]).toMatchObject({ period: "day" });
+    expect(analyticsInputs[0]).toMatchObject({ period: "custom" });
     expect(analyticsInputs[0].startDate).toBeInstanceOf(Date);
     expect(analyticsInputs[0].endDate).toBeInstanceOf(Date);
   });
 
-  it("altera o período da consulta para a análise semanal e mantém a data de referência", () => {
+  it("começa com hoje até hoje sem botões de período nem data de referência", () => {
     render(<OperationalAnalytics />);
-    const dateInput = screen.getByLabelText("Data de referência da análise") as HTMLInputElement;
-    fireEvent.change(dateInput, { target: { value: "2026-09-03" } });
-    fireEvent.click(screen.getByRole("button", { name: "Semana" }));
 
-    expect(analyticsInputs.at(-1)).toMatchObject({ period: "week" });
-    expect((analyticsInputs.at(-1)?.referenceDate ?? new Date()).toISOString()).toContain("2026-09-03T12:00:00.000Z");
-    expect(screen.getByText("Semana ISO 36 · 2026")).toBeTruthy();
+    const today = lisbonDateInputValue(new Date());
+    expect((screen.getByLabelText("Data inicial da análise") as HTMLInputElement).value).toBe(today);
+    expect((screen.getByLabelText("Data final da análise") as HTMLInputElement).value).toBe(today);
+    expect(analyticsInputs.at(-1)?.startDate).toEqual(analyticsInputs.at(-1)?.endDate);
+    expect(analyticsInputs.at(-1)).not.toHaveProperty("referenceDate");
+    expect(screen.queryByLabelText("Data de referência da análise")).toBeNull();
+    expect(screen.queryByText("Data de referência")).toBeNull();
+    for (const label of ["Dia", "Semana", "Mês"]) expect(screen.queryByRole("button", { name: label })).toBeNull();
+    expect(document.querySelectorAll('input[type="date"]')).toHaveLength(2);
   });
 
   it("permite analisar um intervalo personalizado de datas", () => {
@@ -130,5 +135,32 @@ describe("painel de análise operacional", () => {
     expect((analyticsInputs.at(-1)?.startDate ?? new Date()).toISOString()).toContain("2026-08-20T12:00:00.000Z");
     expect((analyticsInputs.at(-1)?.endDate ?? new Date()).toISOString()).toContain("2026-08-31T12:00:00.000Z");
     expect(screen.getByText("Intervalo personalizado")).toBeTruthy();
+  });
+
+  it("apresenta as duas datas inclusivas no cabeçalho sem avançar o limite final", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-27T22:00:00.000Z"));
+    render(<OperationalAnalytics />);
+    const format = (key: string) => new Intl.DateTimeFormat("pt-PT", {
+      timeZone: "Europe/Lisbon", day: "2-digit", month: "short", year: "numeric",
+    }).format(new Date(`${key}T12:00:00.000Z`));
+    expect(screen.getByLabelText("Intervalo da análise").textContent).toBe(`${format("2026-11-27")} – ${format("2026-11-27")}`);
+    fireEvent.change(screen.getByLabelText("Data inicial da análise"), { target: { value: "2026-08-20" } });
+    fireEvent.change(screen.getByLabelText("Data final da análise"), { target: { value: "2026-08-31" } });
+    expect(screen.getByLabelText("Intervalo da análise").textContent).toBe(`${format("2026-08-20")} – ${format("2026-08-31")}`);
+  });
+
+  it("ajusta a data final à inicial e nunca envia um intervalo invertido ou vazio", () => {
+    render(<OperationalAnalytics />);
+    fireEvent.change(screen.getByLabelText("Data inicial da análise"), { target: { value: "2026-08-20" } });
+    fireEvent.change(screen.getByLabelText("Data final da análise"), { target: { value: "2026-08-31" } });
+    fireEvent.change(screen.getByLabelText("Data inicial da análise"), { target: { value: "2026-09-03" } });
+    expect((screen.getByLabelText("Data final da análise") as HTMLInputElement).value).toBe("2026-09-03");
+    fireEvent.change(screen.getByLabelText("Data final da análise"), { target: { value: "2026-09-01" } });
+    expect(analyticsInputs.at(-1)?.startDate).toEqual(analyticsInputs.at(-1)?.endDate);
+    fireEvent.change(screen.getByLabelText("Data inicial da análise"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Data final da análise"), { target: { value: "" } });
+    expect((screen.getByLabelText("Data inicial da análise") as HTMLInputElement).value).toBe("2026-09-03");
+    expect((screen.getByLabelText("Data final da análise") as HTMLInputElement).value).toBe("2026-09-03");
   });
 });

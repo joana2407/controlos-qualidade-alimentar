@@ -4327,3 +4327,214 @@ describe("procedimentos de qualidade por fábrica", () => {
   });
 
 });
+
+describe("operationalAnalytics — isolamento por fábrica e intervalo manual", () => {
+  const analysisDate = new Date("2026-09-01T12:00:00.000Z");
+  const dateBefore = new Date("2026-08-31T12:00:00.000Z");
+  const dateAfter = new Date("2026-09-02T12:00:00.000Z");
+  const filter = { period: "custom" as const, startDate: analysisDate, endDate: analysisDate };
+  const factoryIds = [1, 2, 3, null];
+  const statuses = ["open", "in_progress", "awaiting_validation", "closed"];
+  const severities = ["critical", "high", "medium", "low"];
+  const treatments = ["pending", "in_progress", "completed", "pending"];
+  let fixtureEntries: any[];
+  let fixtureTasks: any[];
+  let fixtureNcs: any[];
+  let fixtureFragile: any[];
+  let dbWrite: ReturnType<typeof vi.fn>;
+
+  function installAnalyticsDatabase() {
+    const rows = new Map<unknown, any[]>([
+      [controlEntries, fixtureEntries], [controlTasks, fixtureTasks], [nonconformities, fixtureNcs],
+      [factories, factoryRows], [areas, []], [checklistItems, []], [checklistItemFactories, []],
+      [checklistItemAreas, []], [checklistAreas, []], [fragileItems, fixtureFragile],
+    ]);
+    vi.mocked(getDb).mockResolvedValue({
+      select: () => ({ from: (table: unknown) => {
+        if (!rows.has(table)) throw new Error("Consulta inesperada no teste de análise operacional");
+        return Promise.resolve(rows.get(table)!);
+      } }),
+      insert: dbWrite, update: dbWrite, delete: dbWrite,
+    } as any);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dbWrite = vi.fn(() => { throw new Error("A análise operacional não deve escrever na DB"); });
+    fixtureFragile = [];
+    fixtureEntries = factoryIds.flatMap((factoryId, index) => ["C", "NC", "N/A"].map((result, resultIndex) => ({
+      id: 60000 + index * 10 + resultIndex,
+      factoryId, module: "sensory", area: "Controlo sensorial", result, completedAt: analysisDate,
+      registeredByProfileId: index + 10, registeredByName: `Técnica ${factoryId ?? "transversal"}`,
+      registeredByTitle: "Tec. Qualidade",
+      payload: result === "NC" ? { incidenceTreatment: { status: treatments[index] } } : {},
+    })));
+    fixtureTasks = factoryIds.flatMap((factoryId, index) => [
+      { id: 61000 + index * 10, factoryId, module: "sensory", area: "Plano do Dia", dueAt: analysisDate, status: "completed", plannedCoverage: ['["submission"]'] },
+      { id: 61001 + index * 10, factoryId, module: "food_defense", area: "Plano do Dia", dueAt: analysisDate, status: "pending", plannedCoverage: ['["food_defense","fd-pendente"]'] },
+      { id: 61002 + index * 10, factoryId, module: "sensory", area: "Plano do Dia", dueAt: analysisDate, status: "cancelled", plannedCoverage: ['["submission"]'] },
+    ]);
+    fixtureNcs = factoryIds.flatMap((factoryId, index) => [
+      { id: 62000 + index * 10, factoryId, module: "sensory", sourceEntryId: 60001 + index * 10, detectedAt: analysisDate, status: statuses[index], severity: severities[index] },
+      { id: 62001 + index * 10, factoryId, module: "sensory", sourceEntryId: null, detectedAt: analysisDate, status: "closed", severity: "low" },
+    ]);
+    installAnalyticsDatabase();
+  });
+
+  function expectSingleFactory(data: Awaited<ReturnType<ReturnType<typeof qualityRouter.createCaller>["operationalAnalytics"]>>, factoryId: number, sensoryOnly = false) {
+    const index = factoryIds.indexOf(factoryId);
+    const selectedFactory = factoryRows.find(factory => factory.id === factoryId)!;
+    expect(data.factoryId).toBe(factoryId);
+    expect(data.factories).toEqual(factoryRows.map(({ id, name }) => ({ id, name })));
+    expect(data.period).toBe("custom");
+    expect(data.periodStart).toEqual(new Date("2026-08-31T23:00:00.000Z"));
+    expect(data.periodEnd).toEqual(new Date("2026-09-01T23:00:00.000Z"));
+    const completion = sensoryOnly
+      ? { total: 1, completed: 1, pending: 0, rate: 100 }
+      : { total: 2, completed: 1, pending: 1, rate: 50 };
+    expect(data.completion).toEqual(completion);
+    expect(data.completionByFactory).toEqual([{ factoryId, label: selectedFactory.name, ...completion }]);
+    expect(data.results).toEqual({ total: 3, conforming: 1, nonconforming: 1, notApplicable: 1, conformity: 50 });
+    expect(data.resultsByFactory).toEqual([{ factoryId, label: selectedFactory.name, ...data.results }]);
+    expect(data.completionByControl).toEqual([
+      { module: "sensory", total: 1, completed: 1, pending: 0, rate: 100, registrations: 3, conforming: 1, nonconforming: 1, notApplicable: 1 },
+      ...(sensoryOnly ? [] : [{ module: "food_defense", total: 1, completed: 0, pending: 1, rate: 0, registrations: 0, conforming: 0, nonconforming: 0, notApplicable: 0 }]),
+    ]);
+    expect(data.incidences.total).toBe(1);
+    expect(data.incidences.byTreatment).toEqual(["pending", "in_progress", "completed"].map(status => ({ status, total: status === treatments[index] ? 1 : 0 })));
+    expect(data.incidences.byDecision).toEqual([{ status: "pending", total: 0 }, { status: "no_nc", total: 0 }, { status: "nc_generated", total: 1 }]);
+    expect(data.incidences.nonconformities.total).toBe(2);
+    expect(data.incidences.nonconformities.byStatus).toEqual(statuses.map(status => ({ status, total: Number(status === statuses[index]) + Number(status === "closed") })));
+    expect(data.incidences.nonconformities.bySeverity).toEqual(severities.map(severity => ({ severity, total: Number(severity === severities[index]) + Number(severity === "low") })));
+    expect(data.activityByTechnician).toEqual([{ profileId: index + 10, name: `Técnica ${factoryId}`, title: "Tec. Qualidade", total: 3, conforming: 1, incidences: 1, nonconforming: 1, generatedNonconformities: 1, conformity: 50 }]);
+    expect(data.activityTrend).toEqual([{ label: "01/09", registrations: 3, incidences: 1, generatedNonconformities: 1, completedTasks: 1, plannedTasks: sensoryOnly ? 1 : 2 }]);
+    expect(dbWrite).not.toHaveBeenCalled();
+  }
+
+  it.each([1, 2, 3])("isola F%s em todos os agregados, incluindo tarefas, técnicos e NC ligadas e autónomas", async factoryId => {
+    const data = await qualityRouter.createCaller(createContext()).operationalAnalytics({ ...filter, factoryId });
+    expectSingleFactory(data, factoryId);
+  });
+
+  it("sem filtro inclui F1/F2/F3 e os dados null apenas nos grupos transversais", async () => {
+    const caller = qualityRouter.createCaller(createContext());
+    await caller.operationalAnalytics({ ...filter, factoryId: 1 });
+    const data = await caller.operationalAnalytics(filter);
+    expect(data.factoryId).toBeNull();
+    expect(data.factories).toEqual(factoryRows.map(({ id, name }) => ({ id, name })));
+    expect(data.results).toEqual({ total: 12, conforming: 4, nonconforming: 4, notApplicable: 4, conformity: 50 });
+    expect(data.resultsByFactory.map(item => [item.factoryId, item.total])).toEqual([[1, 3], [2, 3], [3, 3], [null, 3]]);
+    expect(data.completion).toEqual({ total: 8, completed: 4, pending: 4, rate: 50 });
+    expect(data.completionByFactory.map(item => [item.factoryId, item.total, item.completed])).toEqual([[1, 2, 1], [2, 2, 1], [3, 2, 1], [null, 2, 1]]);
+    expect(data.completionByFactory.at(-1)?.label).toBe("Controlos transversais");
+    expect(data.completionByControl).toEqual([
+      { module: "sensory", total: 4, completed: 4, pending: 0, rate: 100, registrations: 12, conforming: 4, nonconforming: 4, notApplicable: 4 },
+      { module: "food_defense", total: 4, completed: 0, pending: 4, rate: 0, registrations: 0, conforming: 0, nonconforming: 0, notApplicable: 0 },
+    ]);
+    expect(data.incidences.total).toBe(4);
+    expect(data.incidences.byTreatment).toEqual([{ status: "pending", total: 2 }, { status: "in_progress", total: 1 }, { status: "completed", total: 1 }]);
+    expect(data.incidences.byDecision).toEqual([{ status: "pending", total: 0 }, { status: "no_nc", total: 0 }, { status: "nc_generated", total: 4 }]);
+    expect(data.incidences.nonconformities.total).toBe(8);
+    expect(data.incidences.nonconformities.byStatus).toEqual(statuses.map(status => ({ status, total: status === "closed" ? 5 : 1 })));
+    expect(data.incidences.nonconformities.bySeverity).toEqual(severities.map(severity => ({ severity, total: severity === "low" ? 5 : 1 })));
+    expect(data.activityByTechnician).toHaveLength(4);
+    expect(data.activityByTechnician.map(item => item.profileId).sort()).toEqual([10, 11, 12, 13]);
+    expect(data.activityByTechnician.every(item => item.total === 3 && item.generatedNonconformities === 1)).toBe(true);
+    expect(data.activityTrend).toEqual([{ label: "01/09", registrations: 12, incidences: 4, generatedNonconformities: 4, completedTasks: 4, plannedTasks: 8 }]);
+    expect(dbWrite).not.toHaveBeenCalled();
+  });
+
+  it("combina fábrica, controlo e datas e exclui limites externos, outros módulos e registos eliminados", async () => {
+    for (const [index, completedAt] of [dateBefore, dateAfter].entries()) {
+      fixtureEntries.push({ ...fixtureEntries[3], id: 64000 + index, result: "NC", completedAt });
+      fixtureTasks.push({ ...fixtureTasks[3], id: 64100 + index, dueAt: completedAt });
+      fixtureNcs.push({ ...fixtureNcs[2], id: 64200 + index, sourceEntryId: 64000 + index, detectedAt: completedAt });
+    }
+    fixtureEntries.push(
+      { ...fixtureEntries[3], id: 64300, module: "bphf", result: "NC" },
+      { ...fixtureEntries[3], id: 64301, result: "NC", payload: { recordLifecycle: { status: "deleted" } } },
+      { ...fixtureEntries[3], id: 64302, completedAt: new Date("2026-09-01T23:00:00.000Z") },
+    );
+    fixtureTasks.push({ ...fixtureTasks[3], id: 64400, module: "bphf" });
+    fixtureNcs.push({ ...fixtureNcs[2], id: 64500, module: "bphf", sourceEntryId: 64300 });
+    const caller = qualityRouter.createCaller(createContext());
+    const data = await caller.operationalAnalytics({ ...filter, factoryId: 2, module: "sensory" });
+    expect(data.module).toBe("sensory");
+    expectSingleFactory(data, 2, true);
+    fixtureEntries.push({ ...fixtureEntries[3], id: 64600, completedAt: new Date("2026-08-31T23:00:00.000Z") });
+    const startBoundary = await caller.operationalAnalytics({ ...filter, factoryId: 2, module: "sensory" });
+    expect(startBoundary.results).toMatchObject({ total: 4, conforming: 2, nonconforming: 1, notApplicable: 1 });
+    expect(startBoundary.activityTrend[0].registrations).toBe(4);
+  });
+
+  it("não usa uma NC null ou de outra fábrica para gerar decisões ou atividade na fábrica selecionada", async () => {
+    fixtureNcs.splice(0, 1);
+    fixtureNcs.push(
+      { id: 65000, factoryId: null, module: "sensory", sourceEntryId: 60001, detectedAt: analysisDate, status: "open", severity: "critical" },
+      { id: 65001, factoryId: 2, module: "sensory", sourceEntryId: 60001, detectedAt: analysisDate, status: "open", severity: "high" },
+    );
+    const caller = qualityRouter.createCaller(createContext());
+    const selected = await caller.operationalAnalytics({ ...filter, factoryId: 1 });
+    expect(selected.incidences.nonconformities.total).toBe(1);
+    expect(selected.incidences.nonconformities.byStatus.find(item => item.status === "open")?.total).toBe(0);
+    expect(selected.incidences.byDecision).toContainEqual({ status: "pending", total: 1 });
+    expect(selected.incidences.byDecision).toContainEqual({ status: "nc_generated", total: 0 });
+    expect(selected.activityByTechnician[0].generatedNonconformities).toBe(0);
+    expect(selected.activityTrend[0].generatedNonconformities).toBe(0);
+    const all = await caller.operationalAnalytics(filter);
+    expect(all.incidences.byDecision).toContainEqual({ status: "nc_generated", total: 4 });
+    expect(all.activityByTechnician.find(item => item.profileId === 10)?.generatedNonconformities).toBe(1);
+  });
+
+  it("devolve zeros e só a fábrica selecionada nas séries, mas mantém o catálogo completo", async () => {
+    const data = await qualityRouter.createCaller(createContext()).operationalAnalytics({ ...filter, factoryId: 3, module: "temperature_controls" });
+    const zeroCompletion = { total: 0, completed: 0, pending: 0, rate: 0 };
+    expect(data.completion).toEqual(zeroCompletion);
+    expect(data.completionByFactory).toEqual([{ factoryId: 3, label: factoryRows[2].name, ...zeroCompletion }]);
+    expect(data.completionByControl).toEqual([]);
+    expect(data.results).toEqual({ total: 0, conforming: 0, nonconforming: 0, notApplicable: 0, conformity: 0 });
+    expect(data.resultsByFactory).toEqual([{ factoryId: 3, label: factoryRows[2].name, ...data.results }]);
+    expect(data.incidences.total).toBe(0);
+    expect(data.incidences.nonconformities.total).toBe(0);
+    expect([...data.incidences.byTreatment, ...data.incidences.byDecision, ...data.incidences.nonconformities.byStatus, ...data.incidences.nonconformities.bySeverity].every(item => item.total === 0)).toBe(true);
+    expect(data.activityByTechnician).toEqual([]);
+    expect(data.activityTrend).toEqual([{ label: "01/09", registrations: 0, incidences: 0, generatedNonconformities: 0, completedTasks: 0, plannedTasks: 0 }]);
+    expect(data.factories).toEqual(factoryRows.map(({ id, name }) => ({ id, name })));
+    expect(dbWrite).not.toHaveBeenCalled();
+  });
+
+  it("preserva cobertura retroativa fora do intervalo e inferência de Quebráveis com todos os registos ativos", async () => {
+    fixtureFragile.push({ id: 999, factoryId: 1, periodicity: "D", status: "active", name: "Ponto histórico", location: "Produção" });
+    fixtureTasks.push(
+      { id: 66000, factoryId: 1, module: "monthly_checklist", area: "Plano do Dia", dueAt: analysisDate, status: "pending", plannedCoverage: ['["monthly",301,"Geral"]'] },
+      { id: 66001, factoryId: 1, module: "fragile_items", area: "Plano do Dia", dueAt: analysisDate, status: "pending", plannedCoverage: ['["fragile",999]'] },
+    );
+    fixtureEntries.push(
+      { id: 66002, factoryId: 1, module: "monthly_checklist", area: "Geral", result: "N/A", completedAt: dateAfter, payload: { plannedTaskId: 66000, plannedDate: analysisDate.toISOString(), checklistItemId: 301 } },
+      { id: 66003, factoryId: 1, module: "fragile_items", area: "Produção", result: "C", completedAt: dateAfter, payload: { fragileItemId: 999, actualVerificationDate: "2026-09-02" } },
+    );
+    const caller = qualityRouter.createCaller(createContext());
+    const monthly = await caller.operationalAnalytics({ ...filter, factoryId: 1, module: "monthly_checklist" });
+    expect(monthly.results.total).toBe(0);
+    expect(monthly.completion).toEqual({ total: 1, completed: 1, pending: 0, rate: 100 });
+    expect(monthly.activityTrend[0]).toMatchObject({ registrations: 0, completedTasks: 1, plannedTasks: 1 });
+    const fragile = await caller.operationalAnalytics({ ...filter, factoryId: 1, module: "fragile_items" });
+    expect(fragile.results.total).toBe(0);
+    expect(fragile.completion).toEqual({ total: 1, completed: 0, pending: 1, rate: 0 });
+    expect(dbWrite).not.toHaveBeenCalled();
+  });
+
+  it("exige uma sessão PIN mesmo com utilizador autenticado e filtros válidos", async () => {
+    vi.mocked(getDb).mockClear();
+    const caller = qualityRouter.createCaller(createContext(null));
+    await expect(caller.operationalAnalytics({ ...filter, factoryId: 1, module: "sensory" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(getDb).not.toHaveBeenCalled();
+    expect(dbWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -1, 1.5])("rejeita factoryId inválido %s antes de consultar a DB", async factoryId => {
+    vi.mocked(getDb).mockClear();
+    await expect(qualityRouter.createCaller(createContext()).operationalAnalytics({ ...filter, factoryId })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(getDb).not.toHaveBeenCalled();
+  });
+});

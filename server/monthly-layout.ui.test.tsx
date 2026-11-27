@@ -61,7 +61,7 @@ vi.mock("@/lib/trpc", async () => {
   const mutation = () => ({ mutate: vi.fn(), isPending: false });
   return { trpc: {
     useUtils: () => ({ quality: {
-      monthlyChecklistProgress: { invalidate: mocks.invalidateProgress }, reports: { invalidate: mocks.invalidateHistory },
+      monthlyChecklistProgress: { invalidate: mocks.invalidateProgress }, monthlyChecklistSavedResults: { invalidate: mocks.invalidateHistory },
       listChecklistItems: { invalidate: vi.fn() }, listChecklistAreas: { invalidate: vi.fn() },
     } }),
     controlConfiguration: { catalog: { useQuery: (input: { module: string; plannedTaskId?: number }) => {
@@ -70,7 +70,7 @@ vi.mock("@/lib/trpc", async () => {
     } } },
     quality: {
       monthlyChecklistProgress: { useQuery: (input: unknown) => { subscribe(); mocks.progressQuery(input); return { data: mocks.progress, isLoading: mocks.progressLoading, isError: mocks.progressError, refetch: mocks.refetch }; } },
-      reports: { useQuery: (input: unknown, options: unknown) => { subscribe(); mocks.historyQuery(input, options); return { data: { filteredEntries: mocks.entries }, isLoading: mocks.historyLoading, isError: mocks.historyError, refetch: mocks.refetch }; } },
+      monthlyChecklistSavedResults: { useQuery: (input: unknown, options: unknown) => { subscribe(); mocks.historyQuery(input, options); return { data: { filteredEntries: mocks.entries }, isLoading: mocks.historyLoading, isError: mocks.historyError, refetch: mocks.refetch }; } },
       listChecklistItems: { useQuery: () => ({ data: mocks.nativeItems, isLoading: false, refetch: mocks.refetch }) },
       listChecklistAreas: { useQuery: () => ({ data: [{ id: 1, name: "Geral", itemCount: 1 }, { id: 2, name: "Zona mensal", itemCount: 2 }], isLoading: false, refetch: mocks.refetch }) },
       addChecklistItem: { useMutation: () => ({ mutate: mocks.addItem, isPending: false }) },
@@ -198,6 +198,8 @@ describe("Controlo Mensal — layout semanal com dados do ciclo mensal", () => {
     expect(source).toContain('!line-clamp-none');
     expect(source).not.toContain('weeklyChecklistProgress');
     expect(source).not.toContain('weeklyChecklistItemsForFactory');
+    expect(source).toContain('monthlyChecklistSavedResults.useQuery(historyInput');
+    expect(source).not.toContain('quality.reports');
   });
 
   it("F2 usa áreas e pontos mensais do snapshot, nunca locationF3 nem dados semanais", () => {
@@ -207,12 +209,38 @@ describe("Controlo Mensal — layout semanal com dados do ciclo mensal", () => {
     expect(screen.queryByRole("group", { name: "Ponto mensal fábrica 3" })).toBeNull();
     expect(screen.queryByRole("group", { name: "Ponto desativado" })).toBeNull();
     expect(mocks.catalogQuery).toHaveBeenCalledWith({ module: "monthly_checklist", plannedTaskId: 802 });
-    expect(mocks.historyQuery).toHaveBeenCalledWith({ module: "monthly_checklist", factoryId: 2 }, { enabled: true });
+    expect(mocks.historyQuery).toHaveBeenCalledWith({ factoryId: 2, cycleDate: "2026-11" }, { enabled: true });
     setArea("Zona mensal");
     expect(screen.getAllByRole("button", { name: "C" })).toHaveLength(2);
     fireEvent.change(screen.getByRole("combobox", { name: "Fábrica do Controlo Mensal" }), { target: { value: "3" } });
     expect(Array.from(areaSelect().options).map(option => option.value)).toEqual(["", "Geral", "locationF3"]);
     expect(screen.queryByRole("group", { name: "Ponto mensal geral" })).toBeNull();
+  });
+
+  it("trocar o mês muda a chave da consulta mensal sem tarefa/data de conclusão nos argumentos", () => {
+    const mutateAsync = vi.fn();
+    const mounted = render(<Harness factory="2" mutateAsync={mutateAsync} />);
+    expect(mocks.historyQuery).toHaveBeenLastCalledWith({ factoryId: 2, cycleDate: "2026-11" }, { enabled: true });
+    mounted.rerender(<Harness factory="2" mutateAsync={mutateAsync} referenceDate={new Date("2026-12-03T12:00:00Z")} />);
+    expect(mocks.historyQuery).toHaveBeenLastCalledWith({ factoryId: 2, cycleDate: "2026-12" }, { enabled: true });
+    expect(mocks.progressQuery).toHaveBeenLastCalledWith({ date: new Date("2026-12-03T12:00:00Z") });
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("payload mínimo preserva revisão mais recente, resultado/nota apenas de consulta e slots do snapshot", () => {
+    mocks.entries = [
+      entry(10, 101, "Geral", "NC", 1, {}, new Date("2026-12-01T12:00:00Z")),
+      entry(9, 101, "Geral", "C", 1, {}, new Date("2026-12-01T12:00:00Z")),
+      entry(11, 999, "Geral", "NC"),
+    ].map(entry => ({ ...entry, payload: { checklistItemId: entry.payload.checklistItemId, plannedDate: entry.payload.plannedDate } }));
+    recount();
+    const { mutateAsync } = mount();
+    expect(within(card("101")).getByText("NC", { exact: true })).toBeTruthy();
+    expect(within(card("101")).getByText(/Nota mensal guardada/)).toBeTruthy();
+    expect(within(card("101")).queryByRole("textbox")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Ponto desativado" })).toBeNull();
+    expectFilling(1, 1, 4);
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   it("ordena áreas pendentes primeiro sem ordenar internamente o catálogo; área completa pode conter NC", () => {
@@ -269,6 +297,7 @@ describe("Controlo Mensal — layout semanal com dados do ciclo mensal", () => {
     fireEvent.change(textarea, { target: { value: "  Nota NC parcial preservada  " } });
     fireEvent.click(save());
     await waitFor(() => expect(mocks.invalidateProgress).toHaveBeenCalledTimes(1));
+    expect(mocks.invalidateHistory).toHaveBeenCalledWith({ factoryId: 2, cycleDate: "2026-11" });
     expect(screen.getByRole("alert").textContent).toContain("Os pontos já guardados não serão reenviados");
     expect(within(card("101")).getByText("Ponto guardado")).toBeTruthy();
     expectArea("Zona mensal", "pending", 1, 2, 1); expectFilling(2, 1, 3);

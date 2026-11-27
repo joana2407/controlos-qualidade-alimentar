@@ -6803,9 +6803,8 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
   );
   // Do not filter by completion date/task id: historical daily plans of the
   // same factory/month form one canonical cycle, including later registrations.
-  const historyInput = useMemo(() => ({ module: "monthly_checklist" as const,
-    factoryId: Number(factoryId) || undefined }), [factoryId]);
-  const history = trpc.quality.reports.useQuery(historyInput, { enabled: Boolean(factoryId) });
+  const historyInput = useMemo(() => ({ factoryId: Number(factoryId), cycleDate: cycleMonth }), [factoryId, cycleMonth]);
+  const history = trpc.quality.monthlyChecklistSavedResults.useQuery(historyInput, { enabled: Boolean(factoryId) });
   const utils = trpc.useUtils();
   const [area, setArea] = useState("");
   const scope = JSON.stringify([factoryId, snapshotTaskId ?? null, cycleMonth, catalog.query.data?.revision ?? null]);
@@ -7117,7 +7116,7 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
       toast.error(message);
     } finally {
       try {
-        await Promise.all([utils.quality.monthlyChecklistProgress.invalidate(monthlyProgressInput), utils.quality.reports.invalidate(historyInput)]);
+        await Promise.all([utils.quality.monthlyChecklistProgress.invalidate(monthlyProgressInput), utils.quality.monthlyChecklistSavedResults.invalidate(historyInput)]);
         if (latestScope.current === startedScope) setNeedsRefresh(false);
       } catch {
         if (latestScope.current === startedScope) {

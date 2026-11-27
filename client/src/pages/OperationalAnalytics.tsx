@@ -1,5 +1,4 @@
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
@@ -10,7 +9,6 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
-  CalendarDays,
   CheckCircle2,
   ClipboardCheck,
   Loader2,
@@ -34,7 +32,6 @@ import {
   YAxis,
 } from "recharts";
 
-type Period = "day" | "week" | "month" | "custom";
 type FactoryResults = {
   factoryId: number | null;
   label: string;
@@ -44,12 +41,6 @@ type FactoryResults = {
   notApplicable: number;
   conformity: number;
 };
-
-const PERIODS: Array<{ id: Exclude<Period, "custom">; label: string; shortLabel: string }> = [
-  { id: "day", label: "Dia", shortLabel: "Diário" },
-  { id: "week", label: "Semana", shortLabel: "Semanal" },
-  { id: "month", label: "Mês", shortLabel: "Mensal" },
-];
 
 const COLORS = {
   teal: "#0f766e",
@@ -72,43 +63,11 @@ function localDateFromKey(value: string) {
   return lisbonCalendarDateToUtc(value);
 }
 
-function rangeForPeriod(period: Exclude<Period, "custom">, referenceDate: string) {
-  const start = localDateFromKey(referenceDate);
-  const end = new Date(start);
-  if (period === "week") {
-    const weekDay = (start.getDay() + 6) % 7;
-    start.setDate(start.getDate() - weekDay);
-    end.setTime(start.getTime());
-    end.setDate(end.getDate() + 6);
-  } else if (period === "month") {
-    start.setDate(1);
-    end.setMonth(start.getMonth() + 1, 0);
-  }
-  return { startDate: localDateKey(start), endDate: localDateKey(end) };
-}
-
-function isoWeekNumber(dateKey: string) {
-  const date = localDateFromKey(dateKey);
-  const utcDate = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
-  const day = utcDate.getUTCDay() || 7;
-  utcDate.setUTCDate(utcDate.getUTCDate() + 4 - day);
-  const yearStart = new Date(Date.UTC(utcDate.getUTCFullYear(), 0, 1));
-  return Math.ceil(((utcDate.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
-}
-
-function analysisPeriodLabel(period: Period, startDate: string, endDate: string) {
-  const start = localDateFromKey(startDate);
-  const end = localDateFromKey(endDate);
-  if (period === "day" && startDate === endDate) {
-    return `Dia ${start.toLocaleDateString("pt-PT", { day: "2-digit", month: "long", year: "numeric" })}`;
-  }
-  if (period === "week") {
-    return `Semana ISO ${isoWeekNumber(startDate)} · ${start.getFullYear()}`;
-  }
-  if (period === "month") {
-    return start.toLocaleDateString("pt-PT", { month: "long", year: "numeric" });
-  }
-  return "Intervalo personalizado";
+function formatSelectedInterval(startDate: string, endDate: string) {
+  const format = (dateKey: string) => new Intl.DateTimeFormat("pt-PT", {
+    timeZone: "Europe/Lisbon", day: "2-digit", month: "short", year: "numeric",
+  }).format(localDateFromKey(dateKey));
+  return `${format(startDate)} – ${format(endDate)}`;
 }
 
 function formatDateRange(start?: Date | string, end?: Date | string) {
@@ -207,44 +166,35 @@ function DonutLegend({
 }
 
 export default function OperationalAnalytics() {
-  const [period, setPeriod] = useState<Period>("day");
   const [selectedModule, setSelectedModule] = useState<QualityModule | "all">("all");
-  const [referenceDate, setReferenceDate] = useState(() => localDateKey());
+  const [selectedFactory, setSelectedFactory] = useState("all");
   const [startDate, setStartDate] = useState(() => localDateKey());
   const [endDate, setEndDate] = useState(() => localDateKey());
-  const applyPeriod = (nextPeriod: Exclude<Period, "custom">, nextReferenceDate = referenceDate) => {
-    const range = rangeForPeriod(nextPeriod, nextReferenceDate);
-    setPeriod(nextPeriod);
-    setStartDate(range.startDate);
-    setEndDate(range.endDate);
-  };
-  const updateReferenceDate = (nextReferenceDate: string) => {
-    setReferenceDate(nextReferenceDate);
-    if (period !== "custom") applyPeriod(period, nextReferenceDate);
-  };
   const updateStartDate = (nextStartDate: string) => {
-    setPeriod("custom");
+    if (!nextStartDate) return;
     setStartDate(nextStartDate);
     if (nextStartDate > endDate) setEndDate(nextStartDate);
   };
   const updateEndDate = (nextEndDate: string) => {
-    setPeriod("custom");
+    if (!nextEndDate) return;
     setEndDate(nextEndDate < startDate ? startDate : nextEndDate);
   };
   const queryInput = useMemo(
     () => ({
-      period,
-      referenceDate: localDateFromKey(referenceDate),
+      period: "custom" as const,
       startDate: localDateFromKey(startDate),
       endDate: localDateFromKey(endDate),
       ...(selectedModule === "all" ? {} : { module: selectedModule }),
+      ...(selectedFactory === "all" ? {} : { factoryId: Number(selectedFactory) }),
     }),
-    [period, referenceDate, startDate, endDate, selectedModule]
+    [startDate, endDate, selectedModule, selectedFactory]
   );
   const analytics = trpc.quality.operationalAnalytics.useQuery(queryInput);
   const data = analytics.data as any;
-  const periodLabel = PERIODS.find(item => item.id === period)?.shortLabel ?? "Personalizado";
-  const selectedPeriodLabel = analysisPeriodLabel(period, startDate, endDate);
+  const factoryCatalog: Array<{ id: number; name: string }> = data?.factories ?? [];
+  const selectedFactoryLabel = selectedFactory === "all"
+    ? "Todas as fábricas"
+    : factoryCatalog.find(factory => String(factory.id) === selectedFactory)?.name;
   const selectedModuleLabel = selectedModule === "all" ? "Todos os controlos" : moduleLabel(selectedModule);
   const resultsByFactory: FactoryResults[] = data?.resultsByFactory ?? [];
   const completion = data?.completion;
@@ -291,65 +241,50 @@ export default function OperationalAnalytics() {
               Acompanhe a execução do plano, os resultados dos controlos, as incidências e a atividade da equipa no período selecionado.
             </p>
           </div>
-          <div className="grid gap-3 sm:grid-cols-[auto_12rem_12rem] sm:items-end">
-            <div className="rounded-xl bg-white/10 p-1 backdrop-blur-sm" role="group" aria-label="Período de análise">
-              {PERIODS.map(item => (
-                <Button
-                  type="button"
-                  key={item.id}
-                  variant="ghost"
-                  size="sm"
-                  aria-pressed={period === item.id}
-                  onClick={() => applyPeriod(item.id)}
-                  className={`h-9 px-3 text-sm ${period === item.id ? "bg-white text-teal-900 hover:bg-white hover:text-teal-900" : "text-teal-50 hover:bg-white/15 hover:text-white"}`}
-                >
-                  {item.label}
-                </Button>
-              ))}
-            </div>
-            <label className="block text-xs font-medium text-teal-100">
-              Data de referência
-              <div className="relative mt-1.5">
-                <CalendarDays className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-teal-700" />
-                <Input
-                  aria-label="Data de referência da análise"
-                  type="date"
-                  value={referenceDate}
-                  onChange={event => updateReferenceDate(event.target.value)}
-                  className="border-white/70 bg-white pl-9 text-slate-950 shadow-sm"
-                />
-              </div>
-            </label>
-            <div className="grid grid-cols-2 gap-2 sm:col-span-2">
-              <label className="block text-xs font-medium text-teal-100">
+          <div className="grid w-full min-w-0 gap-3 lg:max-w-md lg:shrink-0">
+            <div className="grid min-w-0 grid-cols-2 gap-2">
+              <label className="block min-w-0 text-xs font-medium text-teal-100">
                 Data inicial
-                <Input aria-label="Data inicial da análise" type="date" value={startDate} onChange={event => updateStartDate(event.target.value)} className="mt-1.5 border-white/70 bg-white text-slate-950 shadow-sm" />
+                <Input aria-label="Data inicial da análise" type="date" value={startDate} onChange={event => updateStartDate(event.target.value)} className="mt-1.5 w-full min-w-0 border-white/70 bg-white px-2 text-sm text-slate-950 shadow-sm" />
               </label>
-              <label className="block text-xs font-medium text-teal-100">
+              <label className="block min-w-0 text-xs font-medium text-teal-100">
                 Data final
-                <Input aria-label="Data final da análise" type="date" min={startDate} value={endDate} onChange={event => updateEndDate(event.target.value)} className="mt-1.5 border-white/70 bg-white text-slate-950 shadow-sm" />
+                <Input aria-label="Data final da análise" type="date" min={startDate} value={endDate} onChange={event => updateEndDate(event.target.value)} className="mt-1.5 w-full min-w-0 border-white/70 bg-white px-2 text-sm text-slate-950 shadow-sm" />
               </label>
             </div>
-            <div className="sm:col-span-3">
-              <label htmlFor="analytics-control-filter" className="block text-xs font-medium text-teal-100">
-                Controlo
-              </label>
-              <Select value={selectedModule} onValueChange={value => setSelectedModule(value as QualityModule | "all")}>
-                <SelectTrigger id="analytics-control-filter" aria-label="Filtrar por controlo" className="mt-1.5 w-full border-white/70 bg-white text-slate-950 shadow-sm">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">Todos os controlos</SelectItem>
-                  {MODULES.map(module => <SelectItem key={module.id} value={module.id}>{module.label}</SelectItem>)}
-                </SelectContent>
-              </Select>
+            <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+              <div className="min-w-0">
+                <label htmlFor="analytics-factory-filter" className="block text-xs font-medium text-teal-100">Fábrica</label>
+                <Select value={selectedFactory} onValueChange={setSelectedFactory}>
+                  <SelectTrigger id="analytics-factory-filter" aria-label="Filtrar por fábrica" className="mt-1.5 w-full min-w-0 border-white/70 bg-white text-slate-950 shadow-sm">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Todas as fábricas</SelectItem>
+                    {factoryCatalog.map(factory => <SelectItem key={factory.id} value={String(factory.id)}>{factory.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="min-w-0">
+                <label htmlFor="analytics-control-filter" className="block text-xs font-medium text-teal-100">Controlo</label>
+                <Select value={selectedModule} onValueChange={value => setSelectedModule(value as QualityModule | "all")}>
+                  <SelectTrigger id="analytics-control-filter" aria-label="Filtrar por controlo" className="mt-1.5 w-full min-w-0 border-white/70 bg-white text-slate-950 shadow-sm">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Todos os controlos</SelectItem>
+                    {MODULES.map(module => <SelectItem key={module.id} value={module.id}>{module.label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
           </div>
         </div>
         <div className="relative mt-5 flex flex-wrap items-center gap-2 text-sm text-teal-50">
-          <Badge className="border border-teal-200/30 bg-white/10 text-teal-50 hover:bg-white/10">{selectedPeriodLabel}</Badge>
+          <Badge className="border border-teal-200/30 bg-white/10 text-teal-50 hover:bg-white/10">Intervalo personalizado</Badge>
+          <Badge className="border border-teal-200/30 bg-white/10 text-teal-50 hover:bg-white/10">{selectedFactoryLabel}</Badge>
           <Badge className="border border-teal-200/30 bg-white/10 text-teal-50 hover:bg-white/10">{selectedModuleLabel}</Badge>
-          <span>{formatDateRange(localDateFromKey(startDate), new Date(localDateFromKey(endDate).getTime() + 86_400_000))}</span>
+          <span aria-label="Intervalo da análise">{formatSelectedInterval(startDate, endDate)}</span>
         </div>
       </section>
 
@@ -375,7 +310,7 @@ export default function OperationalAnalytics() {
             <Card className="border-0 panel-shadow">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-lg"><Target className="h-5 w-5 text-teal-700" />Conclusão do plano</CardTitle>
-                <CardDescription>{periodLabel} · {formatDateRange(data.periodStart, data.periodEnd)}</CardDescription>
+                <CardDescription>Intervalo selecionado · {formatDateRange(data.periodStart, data.periodEnd)}</CardDescription>
               </CardHeader>
               <CardContent>
                 {completion.total ? <><div className="h-60"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={completionDonut} dataKey="total" nameKey="label" innerRadius={62} outerRadius={92} paddingAngle={3} strokeWidth={0}>{completionDonut.map((item, index) => <Cell key={index} fill={item.color} />)}</Pie><Tooltip formatter={(value: number) => [`${value} controlos`, ""]} /></PieChart></ResponsiveContainer></div><div className="-mt-32 pb-14 text-center"><p className="font-mono-ui text-4xl font-semibold text-slate-950">{completion.rate}%</p><p className="mt-1 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">Concluído</p></div><DonutLegend items={completionDonut} /></> : <ChartEmpty text="Não existem controlos planeados neste período." />}

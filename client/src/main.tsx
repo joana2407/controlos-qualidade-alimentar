@@ -7,6 +7,7 @@ import superjson from "superjson";
 import App from "./App";
 import { startLogin } from "./const";
 import { initialiseOfflineIncidenceSync } from "./lib/offlineIncidences";
+import { createOperationalProfileCacheGuard, createOperationalSessionRecovery, operationalQueryRetryDelay, OPERATIONAL_SESSION_EXPIRED_EVENT, refetchFailedOperationalQueryOnFocus, retryOperationalQuery } from "./lib/operationalSession";
 import "./index.css";
 
 type DeferredInstallPrompt = Event & {
@@ -50,11 +51,18 @@ const queryClient = new QueryClient({
       // mutações; entre navegações não é necessário repetir leituras estáveis.
       staleTime: 30_000,
       gcTime: 10 * 60_000,
-      refetchOnWindowFocus: false,
-      retry: 1,
+      refetchOnWindowFocus: refetchFailedOperationalQueryOnFocus,
+      refetchOnReconnect: true,
+      retry: retryOperationalQuery,
+      retryDelay: operationalQueryRetryDelay,
     },
   },
 });
+
+const recoverOperationalSession = createOperationalSessionRecovery(queryClient, () => {
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(OPERATIONAL_SESSION_EXPIRED_EVENT));
+});
+const guardOperationalProfileCache = createOperationalProfileCacheGuard(queryClient);
 
 const redirectToLoginIfUnauthorized = (error: unknown) => {
   if (!(error instanceof TRPCClientError)) return;
@@ -68,8 +76,12 @@ const redirectToLoginIfUnauthorized = (error: unknown) => {
 };
 
 queryClient.getQueryCache().subscribe(event => {
+  if (event.type === "updated" && event.action.type === "success") {
+    guardOperationalProfileCache(event.query);
+  }
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.query.state.error;
+    if (recoverOperationalSession(error)) return;
     redirectToLoginIfUnauthorized(error);
     console.error("[API Query Error]", error);
   }
@@ -78,6 +90,7 @@ queryClient.getQueryCache().subscribe(event => {
 queryClient.getMutationCache().subscribe(event => {
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.mutation.state.error;
+    if (recoverOperationalSession(error)) return;
     redirectToLoginIfUnauthorized(error);
     console.error("[API Mutation Error]", error);
   }

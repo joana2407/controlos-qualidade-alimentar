@@ -9468,6 +9468,54 @@ export const qualityRouter = router({
         expected: expectedSlots.length, completedCount: expectedSlots.filter(slot => completedSlots.has(slot)).length };
     }),
 
+  monthlyChecklistSavedResults: qualitySessionProcedure
+    .input(z.object({
+      factoryId: z.number().int().positive(),
+      cycleDate: z.union([z.date(), z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/)]),
+    }))
+    .query(async ({ input }) => {
+      const db = await requireDb();
+      const cycleMonth = typeof input.cycleDate === "string"
+        ? input.cycleDate : localDateKey(input.cycleDate).slice(0, 7);
+      // Read only this factory/module, never tasks, NCs, analytics or photo bytes.
+      // Do not constrain completedAt: late registrations belong to their original
+      // operational month. Keep the existing Lisbon/legacy date fallback in JS.
+      const entries = await db.select({
+        id: controlEntries.id,
+        module: controlEntries.module,
+        factoryId: controlEntries.factoryId,
+        area: controlEntries.area,
+        result: controlEntries.result,
+        notes: controlEntries.notes,
+        completedAt: controlEntries.completedAt,
+        payload: sql<Record<string, unknown>>`JSON_OBJECT(
+          'checklistItemId', JSON_EXTRACT(${controlEntries.payload}, '$.checklistItemId'),
+          'plannedDate', JSON_EXTRACT(${controlEntries.payload}, '$.plannedDate'),
+          'actualVerificationDate', JSON_EXTRACT(${controlEntries.payload}, '$.actualVerificationDate'),
+          'followUpTaskId', JSON_EXTRACT(${controlEntries.payload}, '$.followUpTaskId'),
+          'sourceEntryId', JSON_EXTRACT(${controlEntries.payload}, '$.sourceEntryId'),
+          'recordLifecycle', JSON_OBJECT('status', JSON_EXTRACT(${controlEntries.payload}, '$.recordLifecycle.status'))
+        )`.mapWith((value: unknown): Record<string, unknown> =>
+          entryPayload({ payload: typeof value === "string" ? JSON.parse(value) : value })),
+      }).from(controlEntries).where(and(
+        eq(controlEntries.module, "monthly_checklist"),
+        eq(controlEntries.factoryId, input.factoryId),
+      )).orderBy(desc(controlEntries.completedAt), desc(controlEntries.id));
+      const latestBySlot = new Map<string, (typeof entries)[number]>();
+      entries.forEach(entry => {
+        const payload = entryPayload(entry);
+        if (entry.module !== "monthly_checklist" || entry.factoryId !== input.factoryId ||
+          isDeletedControlEntry(entry) || Number(payload.followUpTaskId) > 0 || Number(payload.sourceEntryId) > 0 ||
+          entryOperationalDate(entry).slice(0, 7) !== cycleMonth ||
+          !["C", "NC", "N/A"].includes(entry.result ?? "")) return;
+        const itemId = Number(payload.checklistItemId);
+        if (!Number.isInteger(itemId) || itemId <= 0) return;
+        const slot = coverageSlot("monthly", itemId, entry.area);
+        if (!latestBySlot.has(slot)) latestBySlot.set(slot, entry);
+      });
+      return { filteredEntries: Array.from(latestBySlot.values()) };
+    }),
+
   monthlyChecklistProgress: qualitySessionProcedure
     .input(z.object({ date: dateInput.optional() }).optional())
     .query(async ({ input }) => {
@@ -11255,6 +11303,7 @@ export const qualityRouter = router({
       z
         .object({
           module: qualityModuleSchema.optional(),
+          factoryId: z.number().int().positive().optional(),
           period: z.enum(["day", "week", "month", "custom"]).default("day"),
           referenceDate: dateInput.optional(),
           startDate: dateInput.optional(),
@@ -11311,11 +11360,16 @@ export const qualityRouter = router({
       };
       const activeEntries = entries.filter(entry => !isDeletedEntry(entry));
       const matchesModule = (item: { module: string }) => !input?.module || item.module === input.module;
+      const matchesFactory = (item: { factoryId: number | null }) =>
+        input?.factoryId === undefined || item.factoryId === input.factoryId;
+      const selectedFactories = factoryCatalog.filter(factory =>
+        input?.factoryId === undefined || factory.id === input.factoryId
+      );
       const entriesInPeriod = activeEntries.filter(entry =>
-        matchesModule(entry) && isWithinPeriod(entry.completedAt)
+        matchesModule(entry) && matchesFactory(entry) && isWithinPeriod(entry.completedAt)
       );
       const plannedTasks = coalesceMonthlyCycleTasks(tasks.filter(
-        task => task.status !== "cancelled" && matchesModule(task) && isWithinPeriod(task.dueAt)
+        task => task.status !== "cancelled" && matchesModule(task) && matchesFactory(task) && isWithinPeriod(task.dueAt)
       ), task => buildPlannedCoverage(task, activeEntries, areaCatalog, monthlyItems,
         monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog));
       const analysedTasks = plannedTasks.map(task => ({
@@ -11349,7 +11403,7 @@ export const qualityRouter = router({
         factoryCatalog.map(factory => [factory.id, factory.name])
       );
       const completionByFactory = [
-        ...factoryCatalog.map(factory => ({
+        ...selectedFactories.map(factory => ({
           factoryId: factory.id,
           label: factory.name,
           ...completionSummary(
@@ -11404,11 +11458,12 @@ export const qualityRouter = router({
       const relevantIncidences = entriesInPeriod.filter(
         entry => entry.result === "NC"
       );
+      const scopedNcs = ncs.filter(nc => matchesModule(nc) && matchesFactory(nc));
       const generatedIncidenceEntries = relevantIncidences.filter(entry => {
         const payload = entryPayload(entry);
         return (
           payload.generatedNonconformity === true ||
-          ncs.some(nc => nc.sourceEntryId === entry.id)
+          scopedNcs.some(nc => nc.sourceEntryId === entry.id)
         );
       });
       const incidenceStatus = ["pending", "in_progress", "completed"] as const;
@@ -11429,14 +11484,14 @@ export const qualityRouter = router({
             const payload = entryPayload(entry);
             const generatedNonconformity =
               payload.generatedNonconformity === true ||
-              ncs.some(nc => nc.sourceEntryId === entry.id);
+              scopedNcs.some(nc => nc.sourceEntryId === entry.id);
             return (
               incidenceDecisionFromPayload(payload, generatedNonconformity) ===
               status
             );
           }).length,
         }));
-      const ncsInPeriod = ncs.filter(nc => matchesModule(nc) && isWithinPeriod(nc.detectedAt));
+      const ncsInPeriod = scopedNcs.filter(nc => isWithinPeriod(nc.detectedAt));
       const generatedEntryIds = new Set(
         generatedIncidenceEntries.map(entry => entry.id)
       );
@@ -11534,7 +11589,7 @@ export const qualityRouter = router({
         };
       });
       const resultsByFactory = [
-        ...factoryCatalog.map(factory => ({ id: factory.id as number | null, name: factory.name })),
+        ...selectedFactories.map(factory => ({ id: factory.id as number | null, name: factory.name })),
         ...(entriesInPeriod.some(entry => entry.factoryId === null) ? [{ id: null, name: "Sem fábrica atribuída" }] : []),
       ].map(factory => {
         const factoryEntries = entriesInPeriod.filter(entry => entry.factoryId === factory.id);
@@ -11550,6 +11605,7 @@ export const qualityRouter = router({
       });
       return {
         module: input?.module ?? null,
+        factoryId: input?.factoryId ?? null,
         resultsByFactory,
         period,
         periodStart,

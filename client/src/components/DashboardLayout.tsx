@@ -3,6 +3,7 @@ import { QualityManagerCopilot } from "@/components/quality/QualityManagerCopilo
 import { QualityAccessProvider, useQualityAccess } from "@/contexts/QualityAccessContext";
 import { trpc } from "@/lib/trpc";
 import { canAccessWorkspace } from "@/lib/workspaceAccess";
+import { OPERATIONAL_SESSION_EXPIRED_EVENT, OPERATIONAL_SESSION_NOTICE, retryOperationalQuery } from "@/lib/operationalSession";
 import { hasQualityExternalPanelAccess, hasQualityPanelAccess, panelsForQualityPath, type QualityExternalPanelKey } from "@shared/quality-panel-access";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -113,13 +114,27 @@ export default function DashboardLayout({
     const saved = localStorage.getItem(SIDEBAR_WIDTH_KEY);
     return saved ? parseInt(saved, 10) : DEFAULT_WIDTH;
   });
-  const access = trpc.quality.accessStatus.useQuery();
+  const [sessionNotice, setSessionNotice] = useState<string>();
+  const access = trpc.quality.accessStatus.useQuery(undefined, {
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    retry: retryOperationalQuery,
+  });
+  useEffect(() => {
+    const onSessionExpired = () => setSessionNotice(OPERATIONAL_SESSION_NOTICE);
+    window.addEventListener(OPERATIONAL_SESSION_EXPIRED_EVENT, onSessionExpired);
+    return () => window.removeEventListener(OPERATIONAL_SESSION_EXPIRED_EVENT, onSessionExpired);
+  }, []);
+  useEffect(() => {
+    if (access.data?.activeProfile) setSessionNotice(undefined);
+  }, [access.data?.activeProfile?.id]);
   useEffect(() => {
     localStorage.setItem(SIDEBAR_WIDTH_KEY, sidebarWidth.toString());
   }, [sidebarWidth]);
 
+  if (access.error) return <main className="grid min-h-screen place-items-center bg-slate-50 p-6"><section role="alert" className="max-w-md rounded-3xl border border-slate-200 bg-white p-8 text-center shadow-sm"><h1 className="text-xl font-bold text-slate-950">Não foi possível confirmar o acesso</h1><p className="mt-3 text-sm leading-6 text-slate-600">Verifique a ligação e tente novamente. Os controlos só serão carregados depois de confirmar a sessão operacional.</p><Button className="mt-6" disabled={access.isFetching} onClick={() => void access.refetch()}>Tentar novamente</Button></section></main>;
   if (access.isLoading || !access.data) return <DashboardLayoutSkeleton />;
-  if (!access.data.activeProfile) return <OperatorPinGate access={access.data} />;
+  if (!access.data.activeProfile) return <OperatorPinGate access={access.data} sessionNotice={sessionNotice} />;
   const accessValue = { activeProfile: access.data.activeProfile, canManage: access.data.canManage, canOperate: access.data.activeProfile?.role !== "viewer" };
   if (workspace === "selector") return <QualityAccessProvider value={accessValue}>{children}</QualityAccessProvider>;
   if (workspace === "quality" && !canAccessWorkspace(access.data.activeProfile, workspace)) return <QualityAccessProvider value={accessValue}><main className="grid min-h-screen place-items-center bg-slate-50 p-6"><section className="max-w-md rounded-3xl border border-slate-200 bg-white p-8 text-center shadow-sm"><p className="text-xs font-semibold uppercase tracking-[0.18em] text-red-700">Acesso restrito</p><h1 className="mt-3 text-2xl font-bold text-slate-950">O QualiControl não está autorizado para o seu perfil.</h1><p className="mt-3 text-sm leading-6 text-slate-600">Contacte a Responsável de Qualidade para rever as permissões do seu perfil PIN.</p><Button className="mt-6" onClick={() => window.location.assign("/")}>Voltar ao início</Button></section></main></QualityAccessProvider>;
