@@ -109,6 +109,12 @@ function card(itemId: string) {
   const item = [1, 2, 3].flatMap(weeklyChecklistItemsForFactory).find(item => item.id === itemId)!;
   return screen.getByRole("group", { name: item.label });
 }
+function visibleCards(factoryId = 1) {
+  return weeklyChecklistItemsForFactory(factoryId).flatMap(item => {
+    const point = screen.queryByRole("group", { name: item.label });
+    return point ? [point] : [];
+  });
+}
 function choose(itemId: string, result: Result, notes?: string) {
   fireEvent.click(within(card(itemId)).getByRole("button", { name: result }));
   if (notes !== undefined) fireEvent.change(within(card(itemId)).getByRole("textbox"), { target: { value: notes } });
@@ -286,5 +292,210 @@ describe("Controlo Semanal — fluxo UI por ponto/área", () => {
     fireEvent.click(screen.getByRole("button", { name: "Atualizar progresso" }));
     await waitFor(() => expect((screen.getByRole("button", { name: "Guardar área" }) as HTMLButtonElement).disabled).toBe(false));
     expect(mutateAsync).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Controlo Semanal — filtros rápidos NC", () => {
+  it("mostra NC guardados e em rascunho só na área selecionada, excluindo C, N/A e pontos sem resultado", () => {
+    const [area, otherArea] = weeklyChecklistItemsForFactory(1)[0].areas;
+    const ids = ["F1-01", "F1-02", "F1-05", "F1-06", "F1-08", "F1-11", "F1-13"];
+    const progress = progressFor(1, [...ids.map(id => slot(id, area)), slot("F1-01", otherArea)]);
+    progress.completed = [
+      { itemId: "F1-01", area, result: "NC", notes: "NC guardado de teste" },
+      { itemId: "F1-02", area, result: "C", notes: "C guardado de teste" },
+      { itemId: "F1-05", area, result: "N/A", notes: null },
+      { itemId: "F1-01", area: otherArea, result: "NC", notes: "NC noutra área de teste" },
+    ];
+    progress.completedCount = progress.completed.length;
+    mocks.progress.set(1, progress);
+    const { mutateAsync } = mount();
+    choose("F1-06", "NC", "NC em rascunho de teste");
+    choose("F1-08", "C");
+    choose("F1-11", "N/A");
+    const all = screen.getByRole("button", { name: "Todos os pontos" });
+    const nc = screen.getByRole("button", { name: "Apenas NC" });
+    expect(all.getAttribute("type")).toBe("button");
+    expect(nc.getAttribute("type")).toBe("button");
+    expect(all.getAttribute("aria-pressed")).toBe("true");
+    expect(nc.getAttribute("aria-pressed")).toBe("false");
+    expect(all.textContent).toMatch(/\b7\b/);
+    expect(nc.textContent).toMatch(/\b2\b/);
+    fireEvent.click(nc);
+    expect(all.getAttribute("aria-pressed")).toBe("false");
+    expect(nc.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText(/A mostrar 2 de 7 pontos nesta área\. 3 NC na fábrica selecionada\./)).toBeTruthy();
+    expect(within(card("F1-01")).getByText(/NC guardado de teste/)).toBeTruthy();
+    expect(within(card("F1-01")).queryByRole("textbox")).toBeNull();
+    expect((within(card("F1-06")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("NC em rascunho de teste");
+    expect(visibleCards()).toHaveLength(2);
+    for (const id of ["F1-02", "F1-05", "F1-08", "F1-11", "F1-13"]) {
+      const item = weeklyChecklistItemsForFactory(1).find(item => item.id === id)!;
+      expect(screen.queryByRole("group", { name: item.label }), id).toBeNull();
+    }
+    expect(screen.queryByText(/NC noutra área de teste/)).toBeNull();
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("limpar o filtro preserva resultados e notas, sem recalcular conformidade ou cobertura apenas sobre NC", () => {
+    const area = weeklyChecklistItemsForFactory(1)[0].areas[0];
+    const progress = progressFor(1, ["F1-01", "F1-02", "F1-05", "F1-06"].map(id => slot(id, area)));
+    progress.completed = [{ itemId: "F1-01", area, result: "NC", notes: "NC guardado de teste" }];
+    progress.completedCount = 1;
+    mocks.progress.set(1, progress);
+    const { mutateAsync } = mount();
+    choose("F1-02", "C", "Nota C preservada");
+    choose("F1-05", "NC", "Nota NC preservada");
+    choose("F1-06", "N/A", "Nota N/A preservada");
+    const factoryCoverage = screen.getByText(/Cobertura total da fábrica: 1 de 4/).textContent;
+    const areaCoverage = screen.getByText(/Cobertura da área: 1 de 4/).textContent;
+    expect(screen.getByText("33%")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(visibleCards()).toHaveLength(2);
+    expect(screen.getByText("33%")).toBeTruthy();
+    expect(screen.getByText(/Cobertura total da fábrica:/).textContent).toBe(factoryCoverage);
+    expect(screen.getByText(/Cobertura da área:/).textContent).toBe(areaCoverage);
+    expect(screen.getByRole("button", { name: "Todos os pontos" }).textContent).toMatch(/\b4\b/);
+    expect(screen.getByRole("button", { name: "Apenas NC" }).textContent).toMatch(/\b2\b/);
+    fireEvent.click(screen.getByRole("button", { name: "Todos os pontos" }));
+    expect(visibleCards()).toHaveLength(4);
+    for (const [id, result, note] of [
+      ["F1-02", "C", "Nota C preservada"],
+      ["F1-05", "NC", "Nota NC preservada"],
+      ["F1-06", "N/A", "Nota N/A preservada"],
+    ] as const) {
+      expect(within(card(id)).getByRole("button", { name: result }).className).toContain(`result-${result === "N/A" ? "na" : result.toLowerCase()}`);
+      expect((within(card(id)).getByRole("textbox") as HTMLTextAreaElement).value).toBe(note);
+    }
+    expect(screen.getByText("33%")).toBeTruthy();
+    expect(screen.getByText(/Cobertura total da fábrica:/).textContent).toBe(factoryCoverage);
+    expect(screen.getByText(/Cobertura da área:/).textContent).toBe(areaCoverage);
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("mostra o estado vazio e permite voltar a todos, incluindo quando o último rascunho deixa de ser NC", () => {
+    const area = weeklyChecklistItemsForFactory(1)[0].areas[0];
+    mocks.progress.set(1, progressFor(1, ["F1-01", "F1-02"].map(id => slot(id, area))));
+    const { mutateAsync } = mount();
+    choose("F1-01", "C", "Nota para manter no estado vazio");
+    choose("F1-02", "N/A");
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(screen.getByText("Não existem pontos NC nesta área.")).toBeTruthy();
+    expect(visibleCards()).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Apenas NC" }).textContent).toMatch(/\b0\b/);
+    const showAll = screen.getByRole("button", { name: "Mostrar todos os pontos" });
+    expect(showAll.getAttribute("type")).toBe("button");
+    fireEvent.click(showAll);
+    expect(screen.getByRole("button", { name: "Todos os pontos" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByText("Não existem pontos NC nesta área.")).toBeNull();
+    expect(visibleCards()).toHaveLength(2);
+    expect((within(card("F1-01")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("Nota para manter no estado vazio");
+    choose("F1-01", "NC");
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(card("F1-01")).toBeTruthy();
+    choose("F1-01", "C");
+    expect(screen.getByText("Não existem pontos NC nesta área.")).toBeTruthy();
+    expect(visibleCards()).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Apenas NC" }).getAttribute("aria-pressed")).toBe("true");
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("mantém Apenas NC ao mudar de área mas repõe Todos ao mudar de fábrica, taskId ou tarefa explícita", async () => {
+    const [first, second] = weeklyChecklistItemsForFactory(1)[0].areas;
+    mocks.progress.set(1, progressFor(1, [slot("F1-01", first), slot("F1-01", second)]));
+    const { mutateAsync, rerender } = mount();
+    choose("F1-01", "NC", "Rascunho NC da primeira área");
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    const areaSelect = screen.getByRole("combobox", { name: "Área / zona" }) as HTMLSelectElement;
+    expect(areaSelect.disabled).toBe(false);
+    expect(Array.from(areaSelect.options).map(option => option.value)).toEqual(["", first, second]);
+    setArea(second);
+    expect(areaSelect.value).toBe(second);
+    expect(screen.getByRole("button", { name: "Apenas NC" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("Não existem pontos NC nesta área.")).toBeTruthy();
+    setArea(first);
+    expect(screen.getByRole("button", { name: "Apenas NC" }).getAttribute("aria-pressed")).toBe("true");
+    expect((within(card("F1-01")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("Rascunho NC da primeira área");
+    fireEvent.change(screen.getByRole("combobox", { name: "Fábrica do Controlo Semanal" }), { target: { value: "2" } });
+    expect(screen.getByRole("button", { name: "Todos os pontos" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.change(screen.getByRole("combobox", { name: "Fábrica do Controlo Semanal" }), { target: { value: "1" } });
+    expect((within(card("F1-01")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+    choose("F1-01", "NC", "Rascunho da tarefa anterior");
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    await act(async () => {
+      mocks.progress.set(1, { ...mocks.progress.get(1)!, taskId: 1701 });
+      publish();
+    });
+    expect(screen.getByRole("button", { name: "Todos os pontos" }).getAttribute("aria-pressed")).toBe("true");
+    expect((within(card("F1-01")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+    choose("F1-01", "NC", "Rascunho da tarefa explícita anterior");
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    rerender(<Harness plannedTaskId={1701} mutateAsync={mutateAsync} />);
+    expect(screen.getByRole("button", { name: "Todos os pontos" }).getAttribute("aria-pressed")).toBe("true");
+    expect((within(card("F1-01")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("pontos por preencher ocultos continuam a bloquear Guardar área e a validação de submissão", () => {
+    const area = weeklyChecklistItemsForFactory(1)[0].areas[0];
+    mocks.progress.set(1, progressFor(1, ["F1-01", "F1-02"].map(id => slot(id, area))));
+    const { mutateAsync } = mount();
+    choose("F1-01", "NC", "NC visível já validado");
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(visibleCards()).toHaveLength(1);
+    const save = screen.getByRole("button", { name: "Guardar área" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(screen.getByText(/guardar a área.*valide também os pontos ocultos/i)).toBeTruthy();
+    fireEvent.submit(save.closest("form")!);
+    expect(mocks.error).toHaveBeenCalledWith("Escolha C, NC ou N/A em todos os pontos por preencher desta área.");
+    expect(mutateAsync).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Todos os pontos" }));
+    choose("F1-02", "C");
+    choose("F1-01", "NC", "   ");
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(save.disabled).toBe(true);
+    fireEvent.submit(save.closest("form")!);
+    expect(mocks.error).toHaveBeenLastCalledWith("Inclua observações em todos os pontos NC.");
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("Guardar área com Apenas NC ativo persiste sequencialmente todos os novos C/NC/N/A, incluindo os ocultos", async () => {
+    const area = weeklyChecklistItemsForFactory(1)[0].areas[0];
+    const progress = progressFor(1, ["F1-01", "F1-02", "F1-05", "F1-06"].map(id => slot(id, area)));
+    progress.completed = [{ itemId: "F1-01", area, result: "NC", notes: "NC já guardado de teste" }];
+    progress.completedCount = 1;
+    mocks.progress.set(1, progress);
+    const firstSave = deferred();
+    const mutateAsync = vi.fn().mockImplementationOnce(async input => { await firstSave.promise; persist(input); })
+      .mockImplementation(async input => { persist(input); });
+    mount(1, mutateAsync);
+    choose("F1-02", "C", "Nota C oculta");
+    choose("F1-05", "NC", "  Nota NC visível  ");
+    choose("F1-06", "N/A", "Nota N/A oculta");
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(visibleCards()).toHaveLength(2);
+    const save = screen.getByRole("button", { name: "Guardar área" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0]).toMatchObject({ result: "C", notes: "Nota C oculta", payload: { weeklyChecklistItemId: "F1-02" } });
+    fireEvent.submit(save.closest("form")!);
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    await act(async () => { firstSave.resolve(); });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Área já guardada" })).toBeTruthy());
+    expect(mutateAsync.mock.calls.map(([input]) => [input.payload.weeklyChecklistItemId, input.result, input.notes])).toEqual([
+      ["F1-02", "C", "Nota C oculta"], ["F1-05", "NC", "Nota NC visível"], ["F1-06", "N/A", "Nota N/A oculta"],
+    ]);
+    expect(mutateAsync.mock.calls.map(([input]) => input.createNonconformity)).toEqual([false, true, false]);
+    expect(mocks.invalidate).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Apenas NC" }).getAttribute("aria-pressed")).toBe("true");
+    expect(visibleCards()).toHaveLength(2);
+    expect(within(card("F1-05")).queryByRole("textbox")).toBeNull();
+    expect(screen.getByText(/Cobertura total da fábrica: 4 de 4/)).toBeTruthy();
+    expect(screen.getByText(/Cobertura da área: 4 de 4/)).toBeTruthy();
+    expect(screen.getByText("33%")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Todos os pontos" }));
+    expect(visibleCards()).toHaveLength(4);
+    expect(within(card("F1-02")).getByText(/Nota C oculta/)).toBeTruthy();
+    expect(within(card("F1-06")).getByText(/Nota N\/A oculta/)).toBeTruthy();
   });
 });

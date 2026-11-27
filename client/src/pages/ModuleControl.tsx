@@ -6000,6 +6000,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
   const [draft, setDraft] = useState<DraftState>({
     scope, results: {}, notes: {}, saved: {},
   });
+  const [resultFilter, setResultFilter] = useState<"all" | "NC">("all");
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const latestScope = useRef(scope);
@@ -6010,6 +6011,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     setDraft(current => current.scope === scope
       ? current
       : { scope, results: {}, notes: {}, saved: {} });
+    setResultFilter("all");
     setSaveError("");
     setNeedsRefresh(false);
   }, [scope]);
@@ -6066,19 +6068,30 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     () => items.filter(item => item.areas.includes(area) && expectedSlots.has(slotKey(item.id, area))),
     [area, items, expectedSlots]
   );
+  const resultFor = (itemId: string, itemArea = area) => {
+    const key = slotKey(itemId, itemArea);
+    return saved.has(key) ? saved.get(key)?.result : results[key];
+  };
+  const ncCountByArea = new Map(areas.map(itemArea => [itemArea, items.filter(item =>
+    item.areas.includes(itemArea) && expectedSlots.has(slotKey(item.id, itemArea)) &&
+    resultFor(item.id, itemArea) === "NC"
+  ).length]));
+  const ncInArea = ncCountByArea.get(area) ?? 0;
+  const ncInFactory = Array.from(ncCountByArea.values()).reduce((total, count) => total + count, 0);
+  // Filtering changes only the visible cards; validation, coverage and saving
+  // continue to use the complete area, including any hidden points.
+  const visibleItems = resultFilter === "NC"
+    ? grouped.filter(item => resultFor(item.id) === "NC")
+    : grouped;
   const groupedBySection = useMemo(() => {
     const sections = new Map<string, typeof grouped>();
-    grouped.forEach(item => {
+    visibleItems.forEach(item => {
       const current = sections.get(item.section) ?? [];
       current.push(item);
       sections.set(item.section, current);
     });
     return Array.from(sections.entries());
-  }, [grouped]);
-  const resultFor = (itemId: string) => {
-    const key = slotKey(itemId, area);
-    return saved.has(key) ? saved.get(key)?.result : results[key];
-  };
+  }, [visibleItems]);
   const applicable = grouped.filter(item => resultFor(item.id) && resultFor(item.id) !== "N/A");
   const conformity = applicable.length
     ? Math.round((applicable.filter(item => resultFor(item.id) === "C").length / applicable.length) * 100)
@@ -6203,7 +6216,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
               <Label htmlFor="weekly-area">Área / zona</Label>
               <Select value={area} onValueChange={guardAreaChange} disabled={locked || !areas.length}>
                 <SelectTrigger id="weekly-area" aria-label="Área / zona"><SelectValue placeholder="Selecione a área" /></SelectTrigger>
-                <SelectContent>{areas.map(item => <SelectItem key={item} value={item}>{item}</SelectItem>)}</SelectContent>
+                <SelectContent>{areas.map(item => <SelectItem key={item} value={item}>{item}{(ncCountByArea.get(item) ?? 0) > 0 ? ` · ${ncCountByArea.get(item)} NC` : ""}</SelectItem>)}</SelectContent>
               </Select>
             </div>
             <div>
@@ -6226,6 +6239,35 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
             </CardContent>
           </Card>
         )}
+        {taskId && grouped.length > 0 && (
+          <Card className="border-0 panel-shadow">
+            <CardContent className="space-y-3 p-4 sm:p-5">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">Filtros rápidos</p>
+                  <p className="mt-1 text-xs text-muted-foreground">Inclui pontos guardados e seleções em curso na área escolhida.</p>
+                </div>
+                <div role="group" aria-label="Filtros rápidos do Controlo Semanal" className="flex flex-wrap gap-2">
+                  <Button type="button" size="sm" variant={resultFilter === "all" ? "default" : "outline"}
+                    aria-label="Todos os pontos" aria-pressed={resultFilter === "all"}
+                    onClick={() => setResultFilter("all")}>
+                    Todos os pontos <span className="ml-2 rounded-md bg-current/10 px-1.5 py-0.5 font-mono-ui text-xs">{grouped.length}</span>
+                  </Button>
+                  <Button type="button" size="sm" variant={resultFilter === "NC" ? "destructive" : "outline"}
+                    className={resultFilter === "NC" ? "" : "border-red-200 text-red-700 hover:bg-red-50 hover:text-red-800"}
+                    aria-label="Apenas NC" aria-pressed={resultFilter === "NC"}
+                    onClick={() => setResultFilter("NC")}>
+                    Apenas NC <span className="ml-2 rounded-md bg-current/10 px-1.5 py-0.5 font-mono-ui text-xs">{ncInArea}</span>
+                  </Button>
+                </div>
+              </div>
+              <p role="status" className="text-xs text-muted-foreground">
+                A mostrar {visibleItems.length} de {grouped.length} pontos nesta área. {ncInFactory} NC na fábrica selecionada.
+              </p>
+              {resultFilter === "NC" && <p className="text-xs text-red-800">O filtro é apenas visual. Para guardar a área, valide também os pontos ocultos.</p>}
+            </CardContent>
+          </Card>
+        )}
         {saveError && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900">{saveError}</p>}
         {!factoryId ? <p className="text-sm text-muted-foreground">Selecione a fábrica.</p>
           : progress.isLoading ? <p role="status" className="text-sm text-muted-foreground">A carregar progresso do Controlo Semanal…</p>
@@ -6241,6 +6283,13 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
             </div>
           ) : !taskId ? <p className="rounded-xl border border-dashed bg-slate-50 p-4 text-sm text-muted-foreground">Não existe uma tarefa semanal disponível para esta fábrica.</p>
           : !grouped.length && <p className="rounded-xl border border-dashed bg-slate-50 p-4 text-sm text-muted-foreground">Não existem pontos aplicáveis nesta área.</p>}
+        {taskId && grouped.length > 0 && resultFilter === "NC" && !visibleItems.length && (
+          <div className="space-y-3 rounded-xl border border-dashed border-red-200 bg-red-50/50 p-5">
+            <p className="text-sm font-medium text-slate-900">Não existem pontos NC nesta área.</p>
+            <p className="text-sm text-muted-foreground">Consulte outra área ou volte à lista completa para continuar o preenchimento.</p>
+            <Button type="button" size="sm" variant="outline" onClick={() => setResultFilter("all")}>Mostrar todos os pontos</Button>
+          </div>
+        )}
         {groupedBySection.map(([section, sectionItems]) => (
           <div key={section} className="space-y-3">
             <div className="rounded-xl bg-slate-900 px-4 py-3 text-sm font-semibold uppercase tracking-wide text-white">{section}</div>
@@ -6251,7 +6300,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
               return (
                 <Card key={key} className="border-0 panel-shadow" role="group" aria-label={item.label}>
                   <CardContent className="space-y-4 p-5">
-                    <div className="flex gap-3"><span className="font-mono-ui rounded-lg bg-teal-50 px-2 py-1 text-xs font-semibold text-teal-700">{String(index + 1).padStart(2, "0")}</span><p className="font-medium">{item.label}</p></div>
+                    <div className="flex gap-3"><span className="font-mono-ui rounded-lg bg-teal-50 px-2 py-1 text-xs font-semibold text-teal-700">{String(grouped.filter(point => point.section === section).findIndex(point => point.id === item.id) + 1).padStart(2, "0")}</span><p className="font-medium">{item.label}</p></div>
                     {registered ? (
                       <div className="space-y-2 rounded-xl bg-slate-50 p-3">
                         <div className="flex items-center gap-2"><ResultBadge value={registered.result} /><span className="text-sm font-medium text-slate-700">Ponto guardado</span></div>
