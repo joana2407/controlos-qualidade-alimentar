@@ -80,7 +80,7 @@ import { trpc } from "@/lib/trpc";
 import { useQualityAccess } from "@/contexts/QualityAccessContext";
 import { FragileOperationsPanel } from "@/components/quality/FragileOperationsPanel";
 import { DISPATCH_CONTROL_CATALOG } from "@shared/dispatch-control";
-import { weeklyChecklistItemsForFactory } from "@shared/weekly-checklist";
+import { weeklyChecklistAreaProgress, weeklyChecklistItemsForFactory } from "@shared/weekly-checklist";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -211,11 +211,14 @@ type FactoryModuleProgress = {
   registeredToday: number;
   percentage: number;
   pendingTaskId?: number;
+  weeklyAreaCounts?: { total: number; completed: number; pending: number };
 };
-const ModuleProgressContext = React.createContext<{
+export const ModuleProgressContext = React.createContext<{
   items: Record<string, ModuleProgress>;
   byFactory: Record<string, FactoryModuleProgress[]>;
   isLoading: boolean;
+  isError?: boolean;
+  operationalDate?: Date;
 }>({ items: {}, byFactory: {}, isLoading: false });
 type DailyControlEntry = {
   id: number;
@@ -2963,6 +2966,8 @@ export default function ModuleControl() {
               | Record<string, FactoryModuleProgress[]>
               | undefined) ?? {},
           isLoading: dashboard.isLoading,
+          isError: dashboard.isError,
+          operationalDate: progressDateInput,
         }}
       >
         <div className="app-grid min-h-full -m-4 p-4 md:-m-6 md:p-6">
@@ -5973,6 +5978,7 @@ export function ShelfLife({ createEntry }: any) {
 export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
   const { factories, factoryId, setFactoryId } = useControlFactory();
   const operationalDateScope = useControlOperationalDate();
+  const progressState = React.useContext(ModuleProgressContext);
   const utils = trpc.useUtils();
   const progressInput = useMemo(
     () => ({ factoryId: Number(factoryId) || 0, plannedTaskId }),
@@ -6068,11 +6074,13 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     () => items.filter(item => item.areas.includes(area) && expectedSlots.has(slotKey(item.id, area))),
     [area, items, expectedSlots]
   );
-  const areaProgressByName = useMemo(() => new Map(areas.map(itemArea => {
-    const points = items.filter(item => item.areas.includes(itemArea) && expectedSlots.has(slotKey(item.id, itemArea)));
-    const completed = points.filter(item => saved.has(slotKey(item.id, itemArea))).length;
-    return [itemArea, { total: points.length, completed, done: points.length > 0 && completed === points.length }];
-  })), [areas, items, expectedSlots, saved]);
+  const areaProgressByName = useMemo(() => new Map(
+    weeklyChecklistAreaProgress(Number(factoryId), expectedSlots, saved.keys()).map(status => [status.area, status])
+  ), [factoryId, expectedSlots, saved]);
+  const selectedFactoryAreaCounts = useMemo(() => {
+    const completed = Array.from(areaProgressByName.values()).filter(status => status.done).length;
+    return { total: areaProgressByName.size, completed, pending: areaProgressByName.size - completed };
+  }, [areaProgressByName]);
   // Reorder only the displayed options, preserving catalogue order within each
   // group and the current selection, including after a successful area save.
   const orderedAreas = useMemo(() => [
@@ -6210,6 +6218,51 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
         icon={ClipboardCheck}
         hideProgress
       />
+      <Card className="border-0 panel-shadow">
+        <CardContent className="space-y-4 p-4 sm:p-5" aria-live="polite">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">Áreas por fábrica</h2>
+            <p className="mt-1 text-xs text-muted-foreground">Data do controlo: {(progressState.operationalDate ?? dateFromOperationalDateKey(operationalDateScope.dateKey)).toLocaleDateString("pt-PT", { timeZone: "Europe/Lisbon" })}. Contam apenas os pontos guardados, não os rascunhos.</p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-3">
+            {factories.filter(factory => [1, 2, 3].includes(factory.id)).map(factory => {
+              const selected = factory.id === Number(factoryId);
+              const factoryProgress = progressState.byFactory.weekly_checklist?.find(item => item.factoryId === factory.id);
+              const isLoading = selected ? progress.isLoading : progressState.isLoading;
+              const isError = selected ? Boolean(progress.error) : Boolean(progressState.isError);
+              const counts = selected && progress.data
+                ? taskId ? selectedFactoryAreaCounts : { total: 0, completed: 0, pending: 0 }
+                : factoryProgress?.weeklyAreaCounts;
+              return (
+                <article key={factory.id} role="group" aria-label={`Resumo de áreas da ${factory.name}`}
+                  className={`min-w-0 rounded-xl border p-3 ${selected ? "border-teal-300 bg-teal-50/30" : "border-slate-200 bg-white"}`}>
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900">{factory.name}</h3>
+                    {selected && <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-800">Selecionada</span>}
+                  </div>
+                  {isLoading ? <p className="text-sm text-muted-foreground">A carregar áreas…</p>
+                    : isError ? <p className="text-sm text-red-800">Não foi possível carregar o progresso.</p>
+                    : !counts ? <p className="text-sm text-muted-foreground">Progresso indisponível.</p>
+                    : <>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="rounded-lg bg-amber-50 px-3 py-2 text-amber-900">
+                          <p className="text-xs font-medium">Pendentes</p>
+                          <p data-testid={`weekly-pending-areas-${factory.id}`} className="font-mono-ui text-2xl font-semibold">{counts.pending}</p>
+                        </div>
+                        <div className="rounded-lg bg-emerald-50 px-3 py-2 text-emerald-900">
+                          <p className="text-xs font-medium">Concluídas</p>
+                          <p data-testid={`weekly-completed-areas-${factory.id}`} className="font-mono-ui text-2xl font-semibold">{counts.completed}</p>
+                        </div>
+                      </div>
+                      <p className="mt-2 text-xs text-muted-foreground">{counts.total ? `${counts.total} áreas no plano` : "Sem plano semanal nesta data"}</p>
+                    </>}
+                </article>
+              );
+            })}
+          </div>
+          <p className="text-xs text-muted-foreground">Uma área concluída tem todos os seus pontos guardados com C, NC ou N/A; não significa ausência de NC.</p>
+        </CardContent>
+      </Card>
       <form onSubmit={submit} className="space-y-5">
         <Card className="border-0 panel-shadow">
           <CardContent className="grid gap-4 p-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_220px] md:items-end">

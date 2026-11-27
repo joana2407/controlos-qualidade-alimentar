@@ -725,3 +725,52 @@ export const WEEKLY_CHECKLIST_SECTIONS = ["FOOD DEFENSE", "HIGIENIZAÇÕES", "CI
 export function weeklyChecklistItemsForFactory(factoryId: number) {
   return WEEKLY_CHECKLIST_ITEMS.filter(item => item.factoryId === factoryId);
 }
+
+/** Progresso das áreas incluídas no snapshot, pela ordem do catálogo da fábrica.
+ * completedSlots deve conter apenas slots persistidos, independentemente de
+ * serem C, NC ou N/A; resultados e rascunhos não são inspecionados aqui.
+ */
+export function weeklyChecklistAreaProgress(
+  factoryId: number,
+  expectedSlots: Iterable<string>,
+  completedSlots: Iterable<string>,
+): Array<{ area: string; total: number; completed: number; done: boolean }> {
+  const expected = new Set(expectedSlots);
+  const completed = new Set(completedSlots);
+  const areas = new Map<string, { area: string; total: number; completed: number }>();
+
+  for (const item of weeklyChecklistItemsForFactory(factoryId)) {
+    for (const area of item.areas) {
+      // Registar todas as áreas primeiro mantém a ordem do catálogo mesmo
+      // quando o snapshot só inclui um ponto posterior dessa área.
+      let progress = areas.get(area);
+      if (!progress) {
+        progress = { area, total: 0, completed: 0 };
+        areas.set(area, progress);
+      }
+      const slot = JSON.stringify(["weekly", item.id, area]);
+      // A interseção com o catálogo exclui slots inválidos, outras fábricas
+      // e células pretas; a interseção com o snapshot exclui pontos novos.
+      if (!expected.has(slot)) continue;
+      progress.total += 1;
+      if (completed.has(slot)) progress.completed += 1;
+    }
+  }
+
+  return Array.from(areas.values())
+    .filter(progress => progress.total > 0)
+    .map(progress => ({ ...progress, done: progress.completed === progress.total }));
+}
+
+/** Conta áreas (não pontos): só uma área com todos os slots esperados
+ * persistidos é concluída; as restantes áreas do snapshot ficam pendentes.
+ */
+export function weeklyChecklistAreaCounts(
+  factoryId: number,
+  expectedSlots: Iterable<string>,
+  completedSlots: Iterable<string>,
+): { total: number; completed: number; pending: number } {
+  const progress = weeklyChecklistAreaProgress(factoryId, expectedSlots, completedSlots);
+  const completed = progress.filter(area => area.done).length;
+  return { total: progress.length, completed, pending: progress.length - completed };
+}

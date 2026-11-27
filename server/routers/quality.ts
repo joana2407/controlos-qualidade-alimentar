@@ -79,7 +79,7 @@ import {
 import { getDispatchProfile } from "../../shared/dispatch-control";
 import { QUALITY_EXTERNAL_PANEL_KEYS, QUALITY_PANEL_KEYS, isQualityExternalPanelKey, isQualityPanelKey, type QualityExternalPanelKey, type QualityPanelKey } from "../../shared/quality-panel-access";
 import { lisbonCalendarDateToUtc, lisbonDateInputValue, lisbonDayBoundsUtc } from "../../shared/lisbon-time";
-import { weeklyChecklistItemsForFactory } from "../../shared/weekly-checklist";
+import { weeklyChecklistAreaCounts, weeklyChecklistItemsForFactory } from "../../shared/weekly-checklist";
 
 const qualityModuleSchema = z.enum(qualityModuleValues);
 const resultSchema = z.enum(resultValues);
@@ -3809,6 +3809,9 @@ export const qualityRouter = router({
                 completed: 0,
                 registeredToday: 0,
                 percentage: 0,
+                ...(module === "weekly_checklist"
+                  ? { weeklyAreaCounts: { total: 0, completed: 0, pending: 0 } }
+                  : {}),
               };
             const pendingControl = factoryControls.find(
               task => !isPlannedControlCompleted(task)
@@ -3830,6 +3833,7 @@ export const qualityRouter = router({
             let completed = isAnnualFoodDefense
               ? 0
               : factoryControls.filter(isPlannedControlCompleted).length;
+            let weeklyAreaCounts: ReturnType<typeof weeklyChecklistAreaCounts> | undefined;
             if (module === "fragile_items") {
               // O catálogo inclui pontos ativos que podem não ter sido
               // publicados no Plano do Dia. Quando existe cobertura explícita
@@ -3974,6 +3978,9 @@ export const qualityRouter = router({
               completed = expectedWeeklySlots.filter(slot =>
                 completedWeeklySlots.has(slot)
               ).length;
+              weeklyAreaCounts = weeklyChecklistAreaCounts(
+                factory.id, expectedWeeklySlots, completedWeeklySlots
+              );
             } else if (module === "temperature_controls") {
               const expectedEquipmentIds = Array.from(
                 new Set(
@@ -4037,6 +4044,7 @@ export const qualityRouter = router({
               ...(pendingControl && reconciled.completed < expected
                 ? { pendingTaskId: pendingControl.id }
                 : {}),
+              ...(weeklyAreaCounts ? { weeklyAreaCounts } : {}),
             };
           }),
         ])

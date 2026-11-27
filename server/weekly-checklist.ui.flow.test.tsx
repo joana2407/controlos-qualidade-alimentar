@@ -2,7 +2,7 @@
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { weeklyChecklistItemsForFactory } from "../shared/weekly-checklist";
+import { weeklyChecklistAreaCounts, weeklyChecklistItemsForFactory } from "../shared/weekly-checklist";
 
 type Result = "C" | "NC" | "N/A";
 type Point = { itemId: string; area: string; result: Result | null; notes: string | null };
@@ -11,6 +11,9 @@ const mocks = vi.hoisted(() => ({
   progress: new Map<number, Progress>(),
   listeners: new Set<() => void>(),
   version: 0,
+  progressLoading: false,
+  progressError: null as Error | null,
+  summaryOverride: {} as Partial<React.ContextType<typeof ModuleProgressContext>>,
   query: vi.fn(),
   invalidate: vi.fn(),
   refetch: vi.fn(),
@@ -73,11 +76,11 @@ vi.mock("@/lib/trpc", async () => {
         return () => { mocks.listeners.delete(listener); };
       }, () => mocks.version);
       mocks.query(input, options);
-      return { data: options.enabled ? mocks.progress.get(input.factoryId) : undefined, isLoading: false, error: null, refetch: mocks.refetch };
+      return { data: options.enabled ? mocks.progress.get(input.factoryId) : undefined, isLoading: mocks.progressLoading, error: mocks.progressError, refetch: mocks.refetch };
     } } },
   } };
 });
-import { ControlFactoryContext, WeeklyChecklist } from "../client/src/pages/ModuleControl";
+import { ControlFactoryContext, ModuleProgressContext, WeeklyChecklist } from "../client/src/pages/ModuleControl";
 
 const slot = (itemId: string, area: string) => JSON.stringify(["weekly", itemId, area]);
 function publish() {
@@ -95,12 +98,34 @@ function persist(input: { factoryId: number; area: string; result: Result; notes
     completedCount: previous.completedCount + 1,
   });
 }
+function summaryFor(factoryId: number) {
+  const progress = mocks.progress.get(factoryId)!;
+  const weeklyAreaCounts = weeklyChecklistAreaCounts(factoryId,
+    progress.taskId === null ? [] : progress.expectedSlots,
+    progress.completed.filter(point => point.result !== null).map(point => slot(point.itemId, point.area)));
+  return {
+    factoryId, expected: progress.expected, completed: progress.completedCount,
+    registeredToday: progress.completedCount, percentage: progress.expected ? Math.round(progress.completedCount / progress.expected * 100) : 0,
+    ...(progress.taskId !== null ? { pendingTaskId: progress.taskId } : {}),
+    weeklyAreaCounts,
+  };
+}
+const operationalDate = new Date("2026-11-27T12:00:00.000Z");
 function Harness({ factory = "1", plannedTaskId, mutateAsync }: { factory?: string; plannedTaskId?: number; mutateAsync: ReturnType<typeof vi.fn> }) {
   const [factoryId, setFactoryId] = React.useState(factory);
+  React.useSyncExternalStore(listener => {
+    mocks.listeners.add(listener);
+    return () => { mocks.listeners.delete(listener); };
+  }, () => mocks.version);
   return <ControlFactoryContext.Provider value={{
     factories: [1, 2, 3].map(id => ({ id, name: `Fábrica ${id} (teste)` })), factoryId, setFactoryId,
   }}>
-    <WeeklyChecklist plannedTaskId={plannedTaskId} createEntry={{ isPending: false, mutateAsync }} />
+    <ModuleProgressContext.Provider value={{
+      items: {}, byFactory: { weekly_checklist: [1, 2, 3].filter(id => mocks.progress.has(id)).map(summaryFor) },
+      isLoading: false, isError: false, operationalDate, ...mocks.summaryOverride,
+    }}>
+      <WeeklyChecklist plannedTaskId={plannedTaskId} createEntry={{ isPending: false, mutateAsync }} />
+    </ModuleProgressContext.Provider>
   </ControlFactoryContext.Provider>;
 }
 function mount(factoryId = 1, mutateAsync = vi.fn(async input => { persist(input); }), plannedTaskId?: number) {
@@ -130,6 +155,31 @@ function card(itemId: string) {
   const item = [1, 2, 3].flatMap(weeklyChecklistItemsForFactory).find(item => item.id === itemId)!;
   return screen.getByRole("group", { name: item.label });
 }
+function factoryAreaCard(factoryId: number) {
+  return screen.getByRole("group", { name: `Resumo de áreas da Fábrica ${factoryId} (teste)` });
+}
+function expectFactoryAreaCounts(factoryId: number, total: number, completed: number, pending: number) {
+  const group = factoryAreaCard(factoryId);
+  const pendingCounter = within(group).getByTestId(`weekly-pending-areas-${factoryId}`);
+  const completedCounter = within(group).getByTestId(`weekly-completed-areas-${factoryId}`);
+  expect(within(group).getByText("Pendentes")).toBeTruthy();
+  expect(within(group).getByText("Concluídas")).toBeTruthy();
+  expect(pendingCounter.textContent).toMatch(new RegExp(`\\b${pending}\\b`));
+  expect(completedCounter.textContent).toMatch(new RegExp(`\\b${completed}\\b`));
+  expect(`${pendingCounter.className} ${pendingCounter.parentElement?.className}`).toContain("amber");
+  expect(`${completedCounter.className} ${completedCounter.parentElement?.className}`).toContain("emerald");
+  if (total > 0) expect(within(group).getByText(`${total} áreas no plano`)).toBeTruthy();
+  else expect(within(group).getByText("Sem plano semanal nesta data")).toBeTruthy();
+  expect(within(group).queryByRole("button")).toBeNull();
+}
+function expectNoFactoryAreaCounts(factoryId: number, message: RegExp) {
+  const group = factoryAreaCard(factoryId);
+  expect(within(group).getByText(message)).toBeTruthy();
+  expect(within(group).queryByTestId(`weekly-pending-areas-${factoryId}`)).toBeNull();
+  expect(within(group).queryByTestId(`weekly-completed-areas-${factoryId}`)).toBeNull();
+  expect(within(group).queryByText(/\d+ áreas no plano/)).toBeNull();
+  expect(within(group).queryByText("Sem plano semanal nesta data")).toBeNull();
+}
 function visibleCards(factoryId = 1) {
   return weeklyChecklistItemsForFactory(factoryId).flatMap(item => {
     const point = screen.queryByRole("group", { name: item.label });
@@ -150,6 +200,9 @@ beforeEach(() => {
   mocks.progress.clear();
   [1, 2, 3].forEach(id => mocks.progress.set(id, progressFor(id)));
   mocks.version = 0;
+  mocks.progressLoading = false;
+  mocks.progressError = null;
+  mocks.summaryOverride = {};
   mocks.query.mockClear();
   mocks.success.mockClear();
   mocks.error.mockClear();
@@ -739,5 +792,181 @@ describe("Controlo Semanal — estado de conclusão no seletor de área", () => 
     expect((within(card("F1-05")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
     expect(screen.queryByText(/NC guardado ao retomar/)).toBeNull();
     expect(mutateAsync).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Controlo Semanal — resumo de áreas das três fábricas", () => {
+  it("mostra três cartões com contagens do snapshot, contando C/NC/N/A guardados e distinguindo áreas parciais", () => {
+    const [first, partial, pending] = weeklyChecklistItemsForFactory(1)[0].areas;
+    const factory1 = progressFor(1, [
+      ...["F1-01", "F1-02", "F1-05"].map(id => slot(id, first)),
+      slot("F1-01", partial), slot("F1-05", partial), slot("F1-01", pending),
+      // Duplicate/foreign/black cells must not manufacture areas or completion.
+      slot("F1-01", first), slot("F2-01", "Produção SG (inc. estufa)"), slot("F1-02", partial),
+    ]);
+    factory1.completed = [
+      { itemId: "F1-01", area: first, result: "C", notes: null },
+      { itemId: "F1-02", area: first, result: "NC", notes: "NC guardado também conclui a área" },
+      { itemId: "F1-05", area: first, result: "N/A", notes: null },
+      { itemId: "F1-01", area: partial, result: "NC", notes: "Área apenas parcialmente guardada" },
+      { itemId: "F1-01", area: first, result: "C", notes: "Duplicado" },
+      { itemId: "F2-01", area: "Produção SG (inc. estufa)", result: "NC", notes: "Outra fábrica" },
+      { itemId: "F1-02", area: partial, result: "C", notes: "Célula preta" },
+      { itemId: "F1-07", area: "Geral", result: "C", notes: "Fora do plano" },
+    ];
+    factory1.completedCount = factory1.completed.length;
+    mocks.progress.set(1, factory1);
+    const factory2 = progressFor(2);
+    factory2.completed = weeklyChecklistItemsForFactory(2).flatMap(item => item.areas.map((area, index) => ({
+      itemId: item.id, area, result: (["C", "NC", "N/A"] as const)[index % 3], notes: "Ponto guardado de teste",
+    })));
+    factory2.completedCount = factory2.completed.length;
+    mocks.progress.set(2, factory2);
+    const [thirdFirst, thirdPending] = weeklyChecklistItemsForFactory(3)[0].areas;
+    mocks.progress.set(3, {
+      ...progressFor(3, [slot("F3-01", thirdFirst), slot("F3-01", thirdPending)]),
+      completed: [{ itemId: "F3-01", area: thirdFirst, result: "N/A", notes: null }], completedCount: 1,
+    });
+    mount();
+    expect(screen.getAllByRole("group", { name: /^Resumo de áreas da Fábrica/ })).toHaveLength(3);
+    expectFactoryAreaCounts(1, 3, 1, 2);
+    const factory2Areas = new Set(weeklyChecklistItemsForFactory(2).flatMap(item => item.areas)).size;
+    expectFactoryAreaCounts(2, factory2Areas, factory2Areas, 0);
+    expectFactoryAreaCounts(3, 2, 1, 1);
+    expect(within(factoryAreaCard(1)).getByText("Selecionada")).toBeTruthy();
+    expect(within(factoryAreaCard(2)).queryByText("Selecionada")).toBeNull();
+    expect(within(factoryAreaCard(3)).queryByText("Selecionada")).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "Fábrica do Controlo Semanal" }), { target: { value: "2" } });
+    expect(within(factoryAreaCard(2)).getByText("Selecionada")).toBeTruthy();
+    expect(within(factoryAreaCard(1)).queryByText("Selecionada")).toBeNull();
+    expectFactoryAreaCounts(1, 3, 1, 2);
+    expectFactoryAreaCounts(2, factory2Areas, factory2Areas, 0);
+    expectFactoryAreaCounts(3, 2, 1, 1);
+  });
+
+  it("rascunhos e filtro NC não alteram os cartões; sucessos locais e retoma de falha parcial atualizam só a fábrica selecionada", async () => {
+    const [completeArea, area, untouchedArea] = weeklyChecklistItemsForFactory(1)[0].areas;
+    mocks.progress.set(1, {
+      ...progressFor(1, [slot("F1-01", completeArea), ...["F1-01", "F1-05", "F1-06"].map(id => slot(id, area)), slot("F1-01", untouchedArea)]),
+      completed: [{ itemId: "F1-01", area: completeArea, result: "NC", notes: "Área anteriormente concluída" }], completedCount: 1,
+    });
+    const factory2Area = weeklyChecklistItemsForFactory(2)[0].areas[0];
+    mocks.progress.set(2, progressFor(2, [slot("F2-01", factory2Area)]));
+    const factory3Area = weeklyChecklistItemsForFactory(3)[0].areas[0];
+    mocks.progress.set(3, {
+      ...progressFor(3, [slot("F3-01", factory3Area)]),
+      completed: [{ itemId: "F3-01", area: factory3Area, result: "N/A", notes: null }], completedCount: 1,
+    });
+    const firstSave = deferred();
+    const failedSave = deferred();
+    const finalRefresh = deferred();
+    // Intentionally leave the server and dashboard snapshots stale: confirmed
+    // successes must appear immediately via the component's local saved map.
+    const mutateAsync = vi.fn()
+      .mockImplementationOnce(async () => { await firstSave.promise; })
+      .mockImplementationOnce(async () => { await failedSave.promise; })
+      .mockResolvedValue({});
+    mocks.invalidate.mockImplementationOnce(async () => { publish(); })
+      .mockImplementationOnce(async () => { await finalRefresh.promise; publish(); });
+    mount(1, mutateAsync);
+    const expectUnchangedFactories = () => {
+      expectFactoryAreaCounts(2, 1, 0, 1);
+      expectFactoryAreaCounts(3, 1, 1, 0);
+    };
+    expectFactoryAreaCounts(1, 3, 1, 2);
+    expectUnchangedFactories();
+    setArea(area);
+    choose("F1-01", "C"); choose("F1-05", "NC", "NC a guardar"); choose("F1-06", "N/A");
+    expectFactoryAreaCounts(1, 3, 1, 2);
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(visibleCards()).toHaveLength(1);
+    expectFactoryAreaCounts(1, 3, 1, 2);
+    expectUnchangedFactories();
+    fireEvent.click(screen.getByRole("button", { name: "Guardar área" }));
+    await act(async () => { firstSave.resolve(); });
+    expect(mutateAsync).toHaveBeenCalledTimes(2);
+    expectAreaState(area, "pending", 1, 3, 1);
+    expectFactoryAreaCounts(1, 3, 1, 2);
+    expectUnchangedFactories();
+    await act(async () => { failedSave.reject(new Error("Falha parcial de teste")); });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Os pontos já guardados não serão reenviados"));
+    expectFactoryAreaCounts(1, 3, 1, 2);
+    expectUnchangedFactories();
+    fireEvent.click(screen.getByRole("button", { name: "Guardar área" }));
+    await waitFor(() => expectFactoryAreaCounts(1, 3, 2, 1));
+    expect(mocks.invalidate).toHaveBeenCalledTimes(2);
+    expect(mocks.progress.get(1)!.completedCount).toBe(1);
+    expect(mutateAsync.mock.calls.map(([input]) => [input.payload.weeklyChecklistItemId, input.result])).toEqual([
+      ["F1-01", "C"], ["F1-05", "NC"], ["F1-05", "NC"], ["F1-06", "N/A"],
+    ]);
+    expectAreaState(area, "completed", 3, 3, 1);
+    expectAreaState(untouchedArea, "pending", 0, 1);
+    expect(screen.getByRole("button", { name: "Apenas NC" }).getAttribute("aria-pressed")).toBe("true");
+    expectUnchangedFactories();
+    await act(async () => { finalRefresh.resolve(); });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Área já guardada" })).toBeTruthy());
+    expectFactoryAreaCounts(1, 3, 2, 1);
+    expectUnchangedFactories();
+  });
+
+  it("sem plano mostra zero; loading, erro e resumo ausente não inventam contagens, mesmo com dados anteriores", async () => {
+    const area = weeklyChecklistItemsForFactory(1)[0].areas[0];
+    mocks.progress.set(1, { ...progressFor(1, [slot("F1-01", area)]), taskId: null });
+    mocks.progress.set(2, progressFor(2, []));
+    const thirdArea = weeklyChecklistItemsForFactory(3)[0].areas[0];
+    mocks.progress.set(3, progressFor(3, [slot("F3-01", thirdArea)]));
+    mount();
+    for (const id of [1, 2]) {
+      expect(within(factoryAreaCard(id)).getByText("Sem plano semanal nesta data")).toBeTruthy();
+      expectFactoryAreaCounts(id, 0, 0, 0);
+    }
+    expectFactoryAreaCounts(3, 1, 0, 1);
+    await act(async () => {
+      mocks.summaryOverride = { isLoading: true };
+      mocks.progressLoading = true;
+      publish();
+    });
+    for (const id of [1, 2, 3]) expectNoFactoryAreaCounts(id, /carregar/i);
+    await act(async () => {
+      mocks.summaryOverride = { isError: true };
+      mocks.progressLoading = false;
+      mocks.progressError = new Error("Não foi possível consultar o progresso");
+      publish();
+    });
+    for (const id of [1, 2, 3]) expectNoFactoryAreaCounts(id, /não foi possível|erro/i);
+    await act(async () => {
+      mocks.summaryOverride = { byFactory: {} };
+      mocks.progressLoading = true;
+      mocks.progressError = null;
+      publish();
+    });
+    for (const id of [1, 2, 3]) expectNoFactoryAreaCounts(id, /indisponível|carregar/i);
+    await act(async () => {
+      mocks.progressLoading = false;
+      mocks.progressError = new Error("Não foi possível consultar o progresso");
+      publish();
+    });
+    for (const id of [1, 2, 3]) expectNoFactoryAreaCounts(id, /indisponível|não foi possível|erro/i);
+    await act(async () => {
+      mocks.progressError = null;
+      publish();
+    });
+    // A successful selected-factory query is authoritative even when the
+    // dashboard summary is missing; absent data is not evidence of no plan.
+    expectFactoryAreaCounts(1, 0, 0, 0);
+    for (const id of [2, 3]) expectNoFactoryAreaCounts(id, /indisponível/i);
+    await act(async () => {
+      mocks.progress.delete(1);
+      publish();
+    });
+    for (const id of [1, 2, 3]) expectNoFactoryAreaCounts(id, /indisponível/i);
+    await act(async () => {
+      mocks.progress.set(1, { ...progressFor(1, [slot("F1-01", area)]), taskId: null });
+      mocks.summaryOverride = {};
+      publish();
+    });
+    expectFactoryAreaCounts(1, 0, 0, 0);
+    expectFactoryAreaCounts(2, 0, 0, 0);
+    expectFactoryAreaCounts(3, 1, 0, 1);
   });
 });
