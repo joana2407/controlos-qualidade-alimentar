@@ -84,8 +84,17 @@ import { createControlEntryInput } from "../control-entry.input";
 import { fragileInspectionCycleAt } from "../../shared/fragile-cycle";
 import { normalizeCatalogEntry } from "../control-catalog.entry-validation";
 import { getControlCatalog, loadControlCatalogs } from "../control-catalog.service";
-import { catalogueForTask, catalogAreasForFactory, catalogPointsForFactory, type ControlCatalog } from "../../shared/control-catalog";
+import { catalogueForTask, catalogAreasForFactory, catalogPointsForFactory, type CatalogPoint, type ControlCatalog } from "../../shared/control-catalog";
 import { weeklyChecklistEntryFields } from "../../shared/weekly-checklist";
+import { fragileRoutineEntryDueDate, isFragileRoutineEntry } from "../../shared/fragile-routine";
+import {
+  authorizeFragileRoutineEntry,
+  inferredFragileRoutineAnchor,
+  fragileRoutineCoverage,
+  fragileRoutineSettings,
+  publishFragileRoutineBatch,
+  updateFragileRoutine,
+} from "../fragile-routine.service";
 
 async function freezeTaskCatalogs(db: any, module: ControlCatalog["module"]) {
   const tasks = await db.select().from(controlTasks).where(eq(controlTasks.module, module));
@@ -978,6 +987,14 @@ function verificationHistoryItemFrom(entry: {
     notes: entry.notes ?? "",
     registeredByName: entry.registeredByName,
     registeredByTitle: entry.registeredByTitle,
+    inspectionKind: payload.inspectionKind ?? (Number(payload.sourceEntryId) > 0 ? "followup" : "routine"),
+    routineDueDate: typeof payload.routineDueDate === "string" ? payload.routineDueDate : null,
+    plannedTaskId: typeof payload.plannedTaskId === "number" ? payload.plannedTaskId : null,
+    plannedDate: typeof payload.plannedDate === "string" ? payload.plannedDate : null,
+    actualVerificationDate: typeof payload.actualVerificationDate === "string" ? payload.actualVerificationDate : null,
+    periodKey: typeof payload.periodKey === "string" ? payload.periodKey : null,
+    periodStart: typeof payload.periodStart === "string" ? payload.periodStart : null,
+    periodEnd: typeof payload.periodEnd === "string" ? payload.periodEnd : null,
     collaboratorName:
       typeof payload.collaboratorName === "string"
         ? payload.collaboratorName
@@ -1049,6 +1066,66 @@ function incidenceOriginFrom(
 
 function coverageSlot(type: string, ...parts: Array<string | number>) {
   return JSON.stringify([type, ...parts]);
+}
+type FragileRoutineItem = {
+  id: number;
+  factoryId: number | null;
+  periodicity: FragilePeriodicity;
+  status: string;
+  routineAnchorDate?: string | null;
+  anticipationBusinessDays?: number | null;
+  inferredRoutineAnchorDate?: string;
+};
+/** Only calendar rules here: adoption/creation must not erase published legacy cycles. */
+function fragileCalendarSettings(item: Pick<FragileRoutineItem, "periodicity" | "routineAnchorDate" | "anticipationBusinessDays">) {
+  return { periodicity: item.periodicity, routineAnchorDate: item.routineAnchorDate,
+    anticipationBusinessDays: item.anticipationBusinessDays ?? 0 };
+}
+function nativeFragilePoint(item: FragileRoutineItem, factoryIds: number[]): CatalogPoint {
+  return { id: String(item.id), label: "", section: "", areaIds: [],
+    factoryIds: item.factoryId ? [item.factoryId] : factoryIds,
+    active: item.status === "active", ...fragileCalendarSettings(item) };
+}
+/** Reuse loaded evidence; never persist an inferred reference or let new extras reanchor Q. */
+function resolvedFragileRoutineItems<T extends FragileRoutineItem>(items: T[], tasks: any[], entries: any[]): Array<T & { inferredRoutineAnchorDate: string }> {
+  const factoryIds = Array.from(new Set<number>([...tasks, ...entries, ...items].map(row => row.factoryId).filter((id): id is number => typeof id === "number")));
+  return items.map(item => {
+    const point = nativeFragilePoint(item, factoryIds);
+    const inferredRoutineAnchorDate = item.inferredRoutineAnchorDate ?? inferredFragileRoutineAnchor({ ...point, routineAnchorDate: null }, tasks, entries);
+    const settings = fragileRoutineSettings({ ...point,
+      routineAnchorDate: point.routineAnchorDate ?? inferredRoutineAnchorDate }, item);
+    return { ...item, ...fragileCalendarSettings(settings), inferredRoutineAnchorDate };
+  });
+}
+/** Snapshot rules, including absent anchors, win over later native configuration. */
+function fragileItemsForTask<T extends FragileRoutineItem>(task: { factoryId: number | null; catalogSnapshot?: ControlCatalog | null; [key: string]: any }, items: T[], entries: any[]): Array<T & { name: string; location: string }> {
+  const resolved = resolvedFragileRoutineItems(items, [task], entries);
+  if (task.catalogSnapshot?.module !== "fragile_items") return resolved.map(item => ({ ...item, name: (item as any).name ?? "", location: (item as any).location ?? "" }));
+  return catalogPointsForFactory(task.catalogSnapshot, task.factoryId ?? 0).map(point => {
+    const native = resolved.find(item => item.id === Number(point.id));
+    const settings = fragileRoutineSettings({ ...point,
+      anticipationBusinessDays: point.anticipationBusinessDays ?? 0,
+      routineAnchorDate: point.routineAnchorDate ?? native?.inferredRoutineAnchorDate ?? inferredFragileRoutineAnchor(point, [task], entries) }, native);
+    return { ...(native ?? {} as T), ...fragileCalendarSettings(settings), id: Number(point.id),
+      factoryId: task.factoryId, status: "active", name: point.label,
+      location: point.areas[0] ?? (native as any)?.location ?? "" };
+  });
+}
+function contributesToFragileRoutine(entry: { payload?: unknown }) {
+  const payload = entryPayload(entry);
+  if (payload.inspectionKind != null) return isFragileRoutineEntry(entry);
+  // Historical linked plans stay valid even when they did not store date fields.
+  return Number(payload.plannedTaskId) > 0 || !(Number(payload.sourceEntryId) > 0 || Number(payload.followUpTaskId) > 0);
+}
+function qualifiedFragileCycleAt(entry: { completedAt: Date; payload?: unknown }, items: Array<{ id: number; periodicity: FragilePeriodicity; [key: string]: unknown }>) {
+  if (!contributesToFragileRoutine(entry)) return null;
+  const payload = entryPayload(entry);
+  if (Number(payload.plannedTaskId) > 0 && payload.inspectionKind == null)
+    return fragileInspectionCycleAt(entry);
+  const item = items.find(item => item.id === payload.fragileItemId);
+  if (!item) return null;
+  const due = fragileRoutineEntryDueDate(entry, fragileCalendarSettings(item as FragileRoutineItem));
+  return due ? lisbonCalendarDateToUtc(due) : null;
 }
 /** Planos diários mensais legados representam o mesmo ciclo por fábrica.
  * Mantém-se a associação original dos registos. Nunca se partilha cobertura
@@ -1160,6 +1237,7 @@ export function completedCoverageSlots(
       return;
     }
     if (module === "fragile_items") {
+      if (!contributesToFragileRoutine(entry)) return;
       if (typeof payload.fragileItemId === "number")
         completed.add(coverageSlot("fragile", payload.fragileItemId));
       return;
@@ -1190,7 +1268,8 @@ export function entryMatchesPlannedTask(
   if (
     isDeletedControlEntry(entry) ||
     entry.module !== task.module ||
-    entry.factoryId !== task.factoryId
+    entry.factoryId !== task.factoryId ||
+    (entry.module === "fragile_items" && !contributesToFragileRoutine(entry))
   )
     return false;
   const payload = entryPayload(entry);
@@ -1428,17 +1507,13 @@ function foodDefenseTaskComplete(entries: Array<{ payload?: unknown }>) {
 }
 
 function fragileItemsTaskComplete(
-  task: { id: number; factoryId: number | null; dueAt: Date },
+  task: { id: number; factoryId: number | null; dueAt: Date; catalogSnapshot?: ControlCatalog | null },
   taskEntries: Array<{ payload?: unknown }>,
   entries: Array<{ module: string; factoryId: number | null; completedAt: Date; payload?: unknown }>,
-  items: Array<{
-    id: number;
-    factoryId: number | null;
-    periodicity: FragilePeriodicity;
-    status: string;
-  }>
+  items: FragileRoutineItem[]
 ) {
   if (!task.factoryId) return false;
+  items = fragileItemsForTask(task, items, entries);
   const dueDate = new Date(task.dueAt);
   const dueDateKey = localDateKey(dueDate);
   const lastInspectionsBeforePlan = new Map<number, Date>();
@@ -1448,11 +1523,13 @@ function fragileItemsTaskComplete(
         entry.module === "fragile_items" &&
         entry.factoryId === task.factoryId &&
         !isDeletedControlEntry(entry) &&
-        localDateKey(fragileInspectionCycleAt(entry)) < dueDateKey
+        contributesToFragileRoutine(entry) &&
+        Boolean(qualifiedFragileCycleAt(entry, items)) &&
+        localDateKey(qualifiedFragileCycleAt(entry, items)!) < dueDateKey
     )
     .forEach(entry => {
       const itemId = entryPayload(entry).fragileItemId;
-      const cycleAt = fragileInspectionCycleAt(entry);
+      const cycleAt = qualifiedFragileCycleAt(entry, items)!;
       if (typeof itemId === "number" && (!lastInspectionsBeforePlan.has(itemId) || cycleAt > lastInspectionsBeforePlan.get(itemId)!))
         lastInspectionsBeforePlan.set(itemId, cycleAt);
     });
@@ -1464,7 +1541,8 @@ function fragileItemsTaskComplete(
         isFragileInspectionPending(
           item.periodicity,
           lastInspectionsBeforePlan.get(item.id),
-          dueDate
+          dueDate,
+          fragileCalendarSettings(item)
         )
     )
     .map(item => item.id);
@@ -1474,6 +1552,7 @@ function fragileItemsTaskComplete(
   if (!expectedItemIds.length) return true;
   const completedItemIds = new Set(
     taskEntries
+      .filter(contributesToFragileRoutine)
       .map(entry => entryPayload(entry).fragileItemId)
       .filter((itemId): itemId is number => typeof itemId === "number")
   );
@@ -1511,12 +1590,7 @@ export function buildPlannedCoverage(
     checklistAreaId: number;
   }>,
   monthlyAreaRows: Array<{ id: number; name: string; active?: string }>,
-  fragileCatalog: Array<{
-    id: number;
-    factoryId: number | null;
-    periodicity: FragilePeriodicity;
-    status: string;
-  }>
+  fragileCatalog: FragileRoutineItem[]
 ) {
   const catalog = task.catalogSnapshot;
   if (catalog && catalog.module === task.module && task.module !== "fragile_items") {
@@ -1593,6 +1667,7 @@ export function buildPlannedCoverage(
     );
   if (task.module === "fragile_items") {
     if (!task.factoryId) return [];
+    fragileCatalog = fragileItemsForTask(task, fragileCatalog, entries);
     const dueDateKey = localDateKey(task.dueAt);
     const lastInspectionsBeforePlan = new Map<number, Date>();
     entries
@@ -1601,11 +1676,13 @@ export function buildPlannedCoverage(
           !isDeletedControlEntry(entry) &&
           entry.module === "fragile_items" &&
           entry.factoryId === task.factoryId &&
-          localDateKey(fragileInspectionCycleAt(entry)) < dueDateKey
+          contributesToFragileRoutine(entry) &&
+          Boolean(qualifiedFragileCycleAt(entry, fragileCatalog)) &&
+          localDateKey(qualifiedFragileCycleAt(entry, fragileCatalog)!) < dueDateKey
       )
       .forEach(entry => {
         const itemId = entryPayload(entry).fragileItemId;
-        const cycleAt = fragileInspectionCycleAt(entry);
+        const cycleAt = qualifiedFragileCycleAt(entry, fragileCatalog)!;
         if (typeof itemId === "number" && (!lastInspectionsBeforePlan.has(itemId) || cycleAt > lastInspectionsBeforePlan.get(itemId)!))
           lastInspectionsBeforePlan.set(itemId, cycleAt);
       });
@@ -1617,7 +1694,8 @@ export function buildPlannedCoverage(
           isFragileInspectionPending(
             item.periodicity,
             lastInspectionsBeforePlan.get(item.id),
-            task.dueAt
+            task.dueAt,
+            fragileCalendarSettings(item)
           )
       )
       .map(item => coverageSlot("fragile", item.id));
@@ -1663,12 +1741,7 @@ export function isHistoricalPlanTaskSatisfied(
     checklistAreaId: number;
   }> = [],
   monthlyAreaRows: Array<{ id: number; name: string; active?: string }> = [],
-  fragileCatalog: Array<{
-    id: number;
-    factoryId: number | null;
-    periodicity: FragilePeriodicity;
-    status: string;
-  }> = []
+  fragileCatalog: FragileRoutineItem[] = []
 ) {
   const taskEntries = coverageEntriesForPlannedTask(entries, task);
   if (Array.isArray(task.plannedCoverage) && (task.plannedCoverage.length || task.catalogSnapshot)) {
@@ -1803,7 +1876,7 @@ async function buildQualityManagerAiBriefing(
     monthlyAssignments,
     monthlyAreaAssignments,
     monthlyAreaRows,
-    fragileCatalog,
+    nativeFragileCatalog,
   ] = (await Promise.all([
     db.select().from(controlTasks).orderBy(controlTasks.dueAt),
     db.select().from(controlEntries).orderBy(desc(controlEntries.completedAt)),
@@ -1819,6 +1892,7 @@ async function buildQualityManagerAiBriefing(
   ])) as [
     any[], any[], any[], any[], any[], any[], any[], any[], any[], any[], any[]
   ];
+  const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, tasks, entries);
   const now = new Date();
   const todayKey = localDateKey(now);
   const { start: todayStart, end: todayEnd } = asDateRange(now);
@@ -2067,7 +2141,7 @@ async function assessControlAuthorization(
     monthlyAreaAssignments,
     monthlyAreaRows,
     factoryCatalog,
-    fragileCatalog,
+    nativeFragileCatalog,
   ] = await Promise.all([
     db.select().from(controlTasks).orderBy(controlTasks.dueAt),
     db.select().from(controlEntries).orderBy(desc(controlEntries.completedAt)),
@@ -2082,6 +2156,7 @@ async function assessControlAuthorization(
     db.select().from(factories).orderBy(factories.name),
     db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
   ]);
+  const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, tasks, entries);
   const allowsSupplementaryDailyEntries =
     input.module === "bphf" ||
     input.module === "internal_analysis" ||
@@ -2288,7 +2363,7 @@ async function reconcilePlannedControlTaskStatus(
   )[0];
   if (!task || task.area !== "Plano do Dia" || task.status === "cancelled")
     return;
-  const [entries, tasks, areaCatalog, monthlyItems, monthlyAssignments, monthlyAreaAssignments, monthlyAreaRows, factoryCatalog, fragileCatalog] =
+  const [entries, tasks, areaCatalog, monthlyItems, monthlyAssignments, monthlyAreaAssignments, monthlyAreaRows, factoryCatalog, nativeFragileCatalog] =
     await Promise.all([
       db.select().from(controlEntries).orderBy(desc(controlEntries.completedAt)),
       db.select().from(controlTasks).orderBy(controlTasks.dueAt),
@@ -2303,6 +2378,7 @@ async function reconcilePlannedControlTaskStatus(
       db.select().from(factories).orderBy(factories.name),
       db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
     ]);
+  const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, tasks, entries);
   const completed = isHistoricalPlanTaskSatisfied(
     task,
     entries,
@@ -2445,7 +2521,7 @@ export function isCoveredByCombinedSameScopePlans(
  */
 export async function reconcilePendingQualityTasks(db: any) {
   const [tasks, entries, areaCatalog, monthlyItems, monthlyAssignments,
-    monthlyAreaAssignments, monthlyAreaRows, factoryCatalog, fragileCatalog] =
+    monthlyAreaAssignments, monthlyAreaRows, factoryCatalog, nativeFragileCatalog] =
     (await Promise.all([
       db.select().from(controlTasks).orderBy(controlTasks.dueAt),
       db.select().from(controlEntries).orderBy(desc(controlEntries.completedAt)),
@@ -2457,7 +2533,7 @@ export async function reconcilePendingQualityTasks(db: any) {
       db.select().from(factories).orderBy(factories.name),
       db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
     ])) as [any[], any[], any[], any[], any[], any[], any[], any[], any[]];
-
+  const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, tasks, entries);
   const hasApprovedHistoricalCompletionRecovery = (entry: any, task: any) => {
     if (!isDeletedControlEntry(entry)) return false;
     const payload = entryPayload(entry);
@@ -3199,7 +3275,7 @@ export const qualityRouter = router({
         factoryCatalog,
         monthlyAreaAssignments,
         monthlyAreaRows,
-        fragileCatalog,
+        nativeFragileCatalog,
       ] = await Promise.all([
         db.select().from(controlTasks).orderBy(controlTasks.dueAt),
         db
@@ -3217,6 +3293,7 @@ export const qualityRouter = router({
         db.select().from(checklistAreas),
         db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
       ]);
+      const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, tasks, entries);
       return coalesceMonthlyCycleTasks(tasks, task => buildPlannedCoverage(task, entries,
         areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog,
         monthlyAreaAssignments, monthlyAreaRows, fragileCatalog))
@@ -3462,7 +3539,7 @@ export const qualityRouter = router({
         ncs,
         entries,
         actions,
-        fragileCatalog,
+        nativeFragileCatalog,
         factoryCatalog,
         areaCatalog,
         monthlyItems,
@@ -3498,6 +3575,7 @@ export const qualityRouter = router({
         db.select().from(checklistItemAreas),
         db.select().from(checklistAreas),
       ]);
+      const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, tasks, entries);
       const scopedTasks = scopeToFactory(tasks, input?.factoryId);
       const scopedNcs = scopeToFactory(ncs, input?.factoryId);
       const scopedEntries = scopeToFactory(entries, input?.factoryId).filter(
@@ -3566,30 +3644,6 @@ export const qualityRouter = router({
         !input?.factoryId && !foodDefensePlannedThisYear;
       const payloadFor = (entry: (typeof entries)[number]) =>
         entryPayload(entry);
-      const lastFragileInspections = new Map<number, Date>();
-      const lastFragileInspectionsBeforeDay = new Map<number, Date>();
-      scopedEntries
-        .filter(entry => entry.module === "fragile_items")
-        .forEach(entry => {
-          const payload = entry.payload;
-          const fragileItemId =
-            payload && typeof payload === "object" && !Array.isArray(payload)
-              ? (payload as { fragileItemId?: unknown }).fragileItemId
-              : null;
-          if (typeof fragileItemId === "number" && !isDeletedControlEntry(entry)) {
-            const inspectionAt = fragileInspectionCycleAt(entry);
-            const inspectionDate = localDateKey(inspectionAt);
-            const latestInspection = lastFragileInspections.get(fragileItemId);
-            if (!latestInspection || inspectionAt > latestInspection)
-              lastFragileInspections.set(fragileItemId, inspectionAt);
-            if (
-              inspectionDate < localDateKey(operationalDate) &&
-              (!lastFragileInspectionsBeforeDay.has(fragileItemId) ||
-                inspectionAt > lastFragileInspectionsBeforeDay.get(fragileItemId)!)
-            )
-              lastFragileInspectionsBeforeDay.set(fragileItemId, inspectionAt);
-          }
-        });
       const isPlannedControlCompleted = (
         task: (typeof plannedControls)[number]
       ) =>
@@ -3783,22 +3837,19 @@ export const qualityRouter = router({
         if (task.module === "fragile_items") {
           const completed = new Set(
             taskEntries
+              .filter(contributesToFragileRoutine)
               .map(entry => entryPayload(entry).fragileItemId)
               .filter((itemId): itemId is number => typeof itemId === "number")
           );
-          const missing = scopedFragileCatalog
-            .filter(
-              item =>
-                item.factoryId === task.factoryId &&
-                item.status === "active" &&
-                isFragileInspectionPending(
-                  item.periodicity,
-                  lastFragileInspectionsBeforeDay.get(item.id),
-                  operationalDate
-                ) &&
-                !completed.has(item.id)
-            )
-            .map(item => item.name);
+          const applicableItems = fragileItemsForTask(task, fragileCatalog, entries);
+          const slots = Array.isArray(task.plannedCoverage) ? task.plannedCoverage
+            : buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments,
+              factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog);
+          const expected = new Set(slots.flatMap(slot => {
+            try { const parsed = JSON.parse(slot); return parsed[0] === "fragile" ? [Number(parsed[1])] : []; }
+            catch { return []; }
+          }));
+          const missing = applicableItems.filter(item => expected.has(item.id) && !completed.has(item.id)).map(item => item.name);
           return { count: missing.length, labels: missing };
         }
         if (task.module === "food_defense") {
@@ -3891,52 +3942,14 @@ export const qualityRouter = router({
               : factoryControls.filter(isPlannedControlCompleted).length;
             let weeklyAreaCounts: ReturnType<typeof weeklyChecklistAreaCounts> | undefined;
             if (module === "fragile_items") {
-              // O catálogo inclui pontos ativos que podem não ter sido
-              // publicados no Plano do Dia. Quando existe cobertura explícita
-              // na tarefa, o resumo deve usar exatamente esse conjunto;
-              // caso contrário, um ponto fora do plano cria uma pendência
-              // falsa (como a Fábrica 1 em 09/10/2026).
-              const plannedFragileItemIds = new Set<number>();
-              let hasExplicitFragileCoverage = false;
-              factoryControls.forEach(task => {
-                if (!Array.isArray(task.plannedCoverage)) return;
-                for (const slot of task.plannedCoverage) {
-                  try {
-                    const parsed = JSON.parse(slot);
-                    if (
-                      Array.isArray(parsed) &&
-                      parsed[0] === "fragile" &&
-                      typeof parsed[1] === "number"
-                    ) {
-                      hasExplicitFragileCoverage = true;
-                      plannedFragileItemIds.add(parsed[1]);
-                    }
-                  } catch {
-                    // Ignora slots antigos inválidos sem interromper o resumo.
-                  }
-                }
-              });
-              const applicablePoints = fragileCatalog.filter(
-                item =>
-                  item.factoryId === factory.id &&
-                  item.status === "active" &&
-                  (!hasExplicitFragileCoverage ||
-                    plannedFragileItemIds.has(item.id)) &&
-                  isFragileInspectionPending(
-                    item.periodicity,
-                    lastFragileInspectionsBeforeDay.get(item.id),
-                    operationalDate
-                  )
-              );
-              expected = applicablePoints.length;
-              const completedPointIds = new Set(
-                factoryEntriesToday
-                  .map(entry => payloadFor(entry).fragileItemId)
-                  .filter((id): id is number => typeof id === "number")
-              );
-              completed = applicablePoints.filter(item =>
-                completedPointIds.has(item.id)
-              ).length;
+              // The original published slots win over current cadence/activation.
+              const expectedSlots = new Set(factoryControls.flatMap(task => Array.isArray(task.plannedCoverage) ? task.plannedCoverage
+                : buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments,
+                  factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog)));
+              const completedSlots = completedCoverageSlots(module, scopedEntries.filter(entry =>
+                factoryControls.some(task => entryMatchesPlannedTask(entry, task))));
+              expected = expectedSlots.size;
+              completed = Array.from(expectedSlots).filter(slot => completedSlots.has(slot)).length;
             } else if (module === "bphf") {
               const expectedAreas = expectedBphfAreas(
                 { factoryId: factory.id },
@@ -4176,20 +4189,14 @@ export const qualityRouter = router({
       const openActions = scopedActions.filter(
         action => action.status !== "verified"
       );
-      const fragilePending = plannedControls.some(
-        task => task.module === "fragile_items"
-      )
-        ? scopedFragileCatalog.filter(
-            item =>
-              item.status === "active" &&
-              isFragileInspectionPending(
-                item.periodicity,
-                lastFragileInspections.get(item.id),
-                now
-              )
-          )
-        : [];
-
+      const fragilePending = new Set(plannedControls.filter(task => task.module === "fragile_items").flatMap(task => {
+        if (isPlannedControlCompleted(task)) return [];
+        const expected = Array.isArray(task.plannedCoverage) ? task.plannedCoverage
+          : buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments,
+            factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog);
+        const completed = completedCoverageSlots("fragile_items", coverageEntriesForPlannedTask(scopedEntries, task));
+        return expected.filter(slot => !completed.has(slot)).map(slot => `${task.factoryId}:${slot}`);
+      }));
       return {
         tasks: visibleAdHocTasks.slice(0, 20),
         plannedControls: plannedControls.map(task => {
@@ -4230,7 +4237,7 @@ export const qualityRouter = router({
           overdue: visibleOverdue.length,
           criticalOpen: critical.length,
           completedToday: completedToday.length,
-          fragilePending: fragilePending.length,
+          fragilePending: fragilePending.size,
           dailyExecutionRate: effectiveDailyExpectedCount
             ? Number(
                 (
@@ -4458,7 +4465,7 @@ export const qualityRouter = router({
         monthlyAreaAssignments,
         monthlyAreaRows,
         factoryCatalog,
-        fragileCatalog,
+        nativeFragileCatalog,
         collaboratorCatalog,
       ] = await Promise.all([
         db.select().from(controlTasks).orderBy(controlTasks.dueAt),
@@ -4478,6 +4485,7 @@ export const qualityRouter = router({
         db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
         db.select().from(bphfInspectionEmployees).orderBy(bphfInspectionEmployees.name),
       ]);
+      const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, tasks, entries);
       const profile = ctx.operatorProfile!;
       return coalesceMonthlyCycleTasks(scopeToFactory(tasks, input?.factoryId), task =>
         buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments,
@@ -4905,7 +4913,7 @@ export const qualityRouter = router({
           code: "BAD_REQUEST",
           message: "Selecione responsáveis ativos para o Plano do Dia.",
         });
-      const [existing, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog, existingEntries] =
+      const [existing, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, nativeFragileCatalog, existingEntries] =
         await Promise.all([
           db.select().from(controlTasks),
           db.select().from(areas).orderBy(areas.name),
@@ -4923,6 +4931,7 @@ export const qualityRouter = router({
             .from(controlEntries)
             .orderBy(desc(controlEntries.completedAt)),
         ]);
+      const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, existing, existingEntries);
       const catalogs = await loadControlCatalogs(db);
       const selectedFactories = Array.from(new Set(input.factoryIds));
       const activeBphfCriteria = Array.from(new Set(catalogs.bphf.points.filter(point => point.active).map(point => point.label)));
@@ -5472,6 +5481,17 @@ export const qualityRouter = router({
         linkedOperationalTask ?? (task.sourceEntryId ? task : coincidentFollowUpTask);
       const mergedSourceEntryId =
         mergedFollowUpTask?.sourceEntryId ?? task.sourceEntryId ?? null;
+      let fragileFollowUpAuthorization: Awaited<ReturnType<typeof authorizeFragileRoutineEntry>> | null = null;
+      if (canonicalTask.module === "fragile_items" && canonicalTask.area === "Plano do Dia") {
+        if (!mergedSourceEntryId)
+          throw new TRPCError({ code: "FORBIDDEN", message: "Registe cada ponto de Quebráveis no formulário de inspeção; não é permitido concluir a rotina sem as verificações." });
+        const origin = (await db.select().from(controlEntries).where(eq(controlEntries.id, mergedSourceEntryId)).limit(1))[0];
+        fragileFollowUpAuthorization = await authorizeFragileRoutineEntry(db, {
+          factoryId: canonicalTask.factoryId ?? undefined,
+          ...(canonicalTask.area === "Plano do Dia" && !canonicalTask.sourceEntryId ? { plannedTaskId: canonicalTask.id } : {}),
+          payload: { inspectionKind: "followup", fragileItemId: origin ? entryPayload(origin).fragileItemId : undefined, sourceEntryId: mergedSourceEntryId, followUpTaskId: mergedFollowUpTask?.id ?? task.id },
+        }, ctx.operatorProfile!);
+      }
       const completedAt = new Date();
       await db
         .update(controlTasks)
@@ -5495,7 +5515,7 @@ export const qualityRouter = router({
           })
           .where(eq(controlTasks.id, mergedFollowUpTask.id));
       }
-      if (canonicalTask.id !== task.id) {
+      if (canonicalTask.id !== task.id && !fragileFollowUpAuthorization?.task) {
         await db
           .update(controlTasks)
           .set({
@@ -5534,6 +5554,11 @@ export const qualityRouter = router({
       ).find(entry => entry.payload?.taskId === canonicalTask.id);
       const canonicalPayload = {
         ... (existingCanonicalEntry ? entryPayload(existingCanonicalEntry) : {}),
+        ...(fragileFollowUpAuthorization?.payload ?? {}),
+        ...(canonicalTask.module === "fragile_items" && mergedSourceEntryId && !fragileFollowUpAuthorization ? {
+          inspectionKind: "followup", routineDueDate: null, plannedTaskId: null,
+          actualVerificationDate: localDateKey(completedAt), fragileItemId: sourceIncidencePayload.fragileItemId,
+        } : {}),
         taskId: canonicalTask.id,
         sourceEntryId: mergedSourceEntryId,
         followUpTaskId: mergedFollowUpTask?.id ?? null,
@@ -5575,6 +5600,8 @@ export const qualityRouter = router({
         });
       }
       const isFollowUpTask = Boolean(mergedFollowUpTask);
+      if (fragileFollowUpAuthorization?.task)
+        await reconcilePlannedControlTaskStatus(db, fragileFollowUpAuthorization.task.id);
       let incidenceReviewRequired = false;
       if (mergedSourceEntryId) {
         const sourceEntry = sourceIncidenceEntry;
@@ -6190,19 +6217,39 @@ export const qualityRouter = router({
 
   createEntry: qualityOperatorProcedure
     .input(createControlEntryInput)
+    .input(z.object({
+      inspectionKind: z.enum(["routine", "additional", "followup"]).optional(),
+      actualVerificationDate: z.string().date().optional(),
+    }))
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
-      const authorization = await requireControlAuthorization(db, {
-        module: input.module,
-        factoryId: input.factoryId ?? null,
-        plannedTaskId: input.plannedTaskId,
-        profile: ctx.operatorProfile!,
-      });
+      if (input.module === "fragile_items") {
+        input.payload = { ...input.payload,
+          ...(input.inspectionKind ? { inspectionKind: input.inspectionKind } : {}),
+          ...(input.actualVerificationDate ? { actualVerificationDate: input.actualVerificationDate } : {}),
+        };
+      }
+      const authorization = input.module === "fragile_items"
+        ? await authorizeFragileRoutineEntry(db, input, ctx.operatorProfile!)
+        : await requireControlAuthorization(db, {
+            module: input.module,
+            factoryId: input.factoryId ?? null,
+            plannedTaskId: input.plannedTaskId,
+            profile: ctx.operatorProfile!,
+          });
+      if ("payload" in authorization) {
+        input.payload = authorization.payload;
+        input.performedAt = authorization.actualDate;
+        input.title = authorization.point.label.slice(0, 180);
+        input.area = authorization.catalog.areas.find((area: ControlCatalog["areas"][number]) =>
+          authorization.point.areaIds.includes(area.id) && area.factoryIds.includes(input.factoryId!))?.name ?? input.area;
+      }
       const plannedDateKey = authorization.task?.dueAt
         ? localDateKey(new Date(authorization.task.dueAt))
         : null;
       const todayKey = localDateKey(new Date());
       if (
+        input.module !== "fragile_items" &&
         input.performedAt &&
         (!plannedDateKey ||
           input.performedAt > todayKey ||
@@ -6240,7 +6287,7 @@ export const qualityRouter = router({
           message: "Indique a justificação para a opção selecionada.",
         });
       const entryCatalog = input.module !== "not_applicable"
-        ? authorization.task?.catalogSnapshot ?? await getControlCatalog(db, input.module) : null;
+        ? ("catalog" in authorization ? authorization.catalog : authorization.task?.catalogSnapshot ?? await getControlCatalog(db, input.module)) : null;
       if (input.module === "weekly_checklist") {
         const itemId = input.payload.weeklyChecklistItemId;
         const item = catalogPointsForFactory(entryCatalog!, input.factoryId ?? 0).find(item => item.id === itemId);
@@ -6269,43 +6316,8 @@ export const qualityRouter = router({
           message:
             "Indique as observações da não conformidade antes de guardar o ponto semanal.",
         });
-      if (input.module === "fragile_items") {
-        const fragileItemId = input.payload.fragileItemId;
-        if (typeof fragileItemId === "number" && input.factoryId) {
-          const targetOperationalDate =
-            input.performedAt ?? plannedDateKey ?? todayKey;
-          const existingFragileEntries = await db
-            .select()
-            .from(controlEntries)
-            .where(
-              and(
-                eq(controlEntries.module, "fragile_items"),
-                eq(controlEntries.factoryId, input.factoryId)
-              )
-            )
-            .orderBy(desc(controlEntries.completedAt));
-          const alreadyRegistered = existingFragileEntries.some(entry => {
-            if (isDeletedControlEntry(entry)) return false;
-            const payload = entryPayload(entry);
-            const registeredItemId = payload.fragileItemId;
-            if (registeredItemId !== fragileItemId) return false;
-            const actualDate = payload.actualVerificationDate;
-            const registeredOperationalDate =
-              typeof actualDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(actualDate)
-                ? actualDate
-                : entryOperationalDate(entry);
-            return registeredOperationalDate === targetOperationalDate;
-          });
-          if (alreadyRegistered)
-            throw new TRPCError({
-              code: "CONFLICT",
-              message:
-                "Este ponto de Quebráveis já foi verificado na data selecionada.",
-            });
-        }
-      }
       const completedAt = input.performedAt
-        ? new Date(`${input.performedAt}T12:00:00`)
+        ? lisbonCalendarDateToUtc(input.performedAt)
         : new Date();
       let normalizedPayload = { ...input.payload };
       let normalizedResult = input.result ?? null;
@@ -6519,7 +6531,6 @@ export const qualityRouter = router({
         const [
           taskEntries,
           progressAreas,
-          progressFragileItems,
           progressChecklistItems,
           progressChecklistAssignments,
           progressChecklistAreaAssignments,
@@ -6531,7 +6542,6 @@ export const qualityRouter = router({
             .from(controlEntries)
             .orderBy(desc(controlEntries.completedAt)),
           db.select().from(areas).orderBy(areas.name),
-          db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
           db.select().from(checklistItems).orderBy(checklistItems.sortOrder),
           db
             .select()
@@ -6550,6 +6560,7 @@ export const qualityRouter = router({
         const taskEntriesForPlan = taskEntries.filter(
           entry =>
             !isDeletedControlEntry(entry) &&
+            (entry.module !== "fragile_items" || contributesToFragileRoutine(entry)) &&
             entry.module === input.module &&
             entry.factoryId === authorization.task!.factoryId &&
             taskPayload(entry).plannedTaskId === authorization.task!.id
@@ -6599,41 +6610,6 @@ export const qualityRouter = router({
             ...taskEntriesForPlan,
             { payload: input.payload },
           ]);
-        } else if (input.module === "fragile_items") {
-          const priorInspections = new Map<number, Date>();
-          taskEntries
-            .filter(
-              entry =>
-                entry.module === "fragile_items" &&
-                !isDeletedControlEntry(entry) &&
-                localDateKey(fragileInspectionCycleAt(entry)) < localDateKey(new Date(authorization.task!.dueAt))
-            )
-            .forEach(entry => {
-              const itemId = taskPayload(entry).fragileItemId;
-              const cycleAt = fragileInspectionCycleAt(entry);
-              if (typeof itemId === "number" && (!priorInspections.has(itemId) || cycleAt > priorInspections.get(itemId)!))
-                priorInspections.set(itemId, cycleAt);
-            });
-          const expectedItemIds = progressFragileItems
-            .filter(
-              item =>
-                item.factoryId === authorization.task!.factoryId &&
-                item.status === "active" &&
-                isFragileInspectionPending(
-                  item.periodicity,
-                  priorInspections.get(item.id),
-                  new Date(authorization.task!.dueAt)
-                )
-            )
-            .map(item => item.id);
-          const completedItemIds = new Set(
-            taskEntriesForPlan
-              .map(entry => taskPayload(entry).fragileItemId)
-              .filter((id): id is number => typeof id === "number")
-          );
-          plannedControlComplete =
-            expectedItemIds.length > 0 &&
-            expectedItemIds.every(id => completedItemIds.has(id));
         }
       }
       if (authorization.task) {
@@ -6645,7 +6621,7 @@ export const qualityRouter = router({
           canonicalMonthlyAreaAssignments,
           canonicalMonthlyAreas,
           canonicalFactories,
-          canonicalFragileItems,
+          nativeCanonicalFragileItems,
         ] = await Promise.all([
           db.select().from(controlEntries).orderBy(desc(controlEntries.completedAt)),
           db.select().from(areas).orderBy(areas.name),
@@ -6659,6 +6635,9 @@ export const qualityRouter = router({
           db.select().from(factories).orderBy(factories.name),
           db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
         ]);
+        const canonicalFragileTasks = input.module === "fragile_items" && nativeCanonicalFragileItems.some(item => item.periodicity === "Q" && !item.routineAnchorDate)
+          ? await db.select().from(controlTasks).where(eq(controlTasks.module, "fragile_items")) : [authorization.task];
+        const canonicalFragileItems = resolvedFragileRoutineItems(nativeCanonicalFragileItems, canonicalFragileTasks, canonicalEntries);
         const currentEntryForCompletion = {
           module: input.module,
           factoryId: input.factoryId ?? authorization.task.factoryId,
@@ -9620,6 +9599,40 @@ export const qualityRouter = router({
       );
     }),
 
+  fragileRoutineCoverage: qualitySessionProcedure
+    .input(z.object({
+      factoryId: z.number().int().positive().optional(),
+      referenceDate: z.coerce.date().optional(),
+      horizon: z.enum(["week", "month"]).optional(),
+    }).optional())
+    .query(async ({ ctx, input }) => fragileRoutineCoverage(await requireDb(), input ?? {}, ctx.operatorProfile!)),
+
+  publishFragileRoutineBatch: qualityManagerProcedure
+    .input(z.object({
+      factoryId: z.number().int().positive(),
+      referenceDate: z.coerce.date().optional(),
+      horizon: z.enum(["week", "month"]),
+      rowIds: z.array(z.string().min(1)).min(1).max(5000),
+      assigneeProfileIds: z.array(z.number().int().positive()).min(1).max(10),
+    }))
+    .mutation(async ({ ctx, input }) => publishFragileRoutineBatch(await requireDb(), input, ctx.operatorProfile!, {
+      profileId: ctx.operatorProfile!.id, name: ctx.operatorProfile!.name, openId: ctx.user!.openId,
+    })),
+
+  updateFragileRoutine: qualityManagerProcedure
+    .input(z.object({
+      itemId: z.number().int().positive(), expectedRevision: z.number().int().nonnegative(),
+      reason: z.string().trim().min(1).max(500),
+      routineAnchorDate: z.string().date().nullable().optional(),
+      routineEffectiveFrom: z.string().date().nullable().optional(),
+      anticipationBusinessDays: z.number().int().min(0).max(10),
+      responsibleProfileId: z.number().int().positive().nullable(),
+      substituteProfileId: z.number().int().positive().nullable(),
+    }))
+    .mutation(async ({ ctx, input }) => updateFragileRoutine(await requireDb(), input, {
+      profileId: ctx.operatorProfile!.id, name: ctx.operatorProfile!.name, openId: ctx.user!.openId,
+    })),
+
   listFragileItems: qualitySessionProcedure
     .input(
       z
@@ -9631,7 +9644,7 @@ export const qualityRouter = router({
     )
     .query(async ({ input }) => {
       const db = await requireDb();
-      const [items, entries] = await Promise.all([
+      const [nativeItems, entries] = await Promise.all([
         db
           .select()
           .from(fragileItems)
@@ -9646,6 +9659,9 @@ export const qualityRouter = router({
           .where(eq(controlEntries.module, "fragile_items"))
           .orderBy(desc(controlEntries.completedAt)),
       ]);
+      const tasks = nativeItems.some(item => item.periodicity === "Q" && !item.routineAnchorDate)
+        ? await db.select().from(controlTasks).where(eq(controlTasks.module, "fragile_items")) : [];
+      const items = resolvedFragileRoutineItems(nativeItems, tasks, entries);
       const lastInspections = new Map<number, Date>();
       const lastActualInspections = new Map<number, Date>();
       entries.forEach(entry => {
@@ -9654,8 +9670,9 @@ export const qualityRouter = router({
           payload && typeof payload === "object" && !Array.isArray(payload)
             ? (payload as { fragileItemId?: unknown }).fragileItemId
             : null;
-        if (typeof itemId === "number" && !isDeletedControlEntry(entry)) {
-          const inspectionAt = fragileInspectionCycleAt(entry);
+        if (typeof itemId === "number" && !isDeletedControlEntry(entry) && contributesToFragileRoutine(entry)) {
+          const inspectionAt = qualifiedFragileCycleAt(entry, items);
+          if (!inspectionAt) return;
           const actualAt = fragileInspectionAt(entry);
           const latestActual = lastActualInspections.get(itemId);
           if (!latestActual || actualAt > latestActual) lastActualInspections.set(itemId, actualAt);
@@ -9685,7 +9702,8 @@ export const qualityRouter = router({
             nextInspectionAt: fragileInspectionDueDate(
               item.periodicity,
               lastCycleAt,
-              nextReferenceDate
+              nextReferenceDate,
+              fragileCalendarSettings(item)
             ),
           };
         });
@@ -9704,7 +9722,7 @@ export const qualityRouter = router({
     )
     .query(async ({ input }) => {
       const db = await requireDb();
-      const [items, entries] = await Promise.all([
+      const [nativeItems, entries, tasks] = await Promise.all([
         db
           .select()
           .from(fragileItems)
@@ -9718,7 +9736,9 @@ export const qualityRouter = router({
           .from(controlEntries)
           .where(eq(controlEntries.module, "fragile_items"))
           .orderBy(desc(controlEntries.completedAt)),
+        db.select().from(controlTasks).where(eq(controlTasks.module, "fragile_items")).orderBy(desc(controlTasks.dueAt)),
       ]);
+      const items = resolvedFragileRoutineItems(nativeItems, tasks, entries);
       const lastInspections = new Map<number, Date>();
       const lastActualInspections = new Map<number, Date>();
       entries.forEach(entry => {
@@ -9727,8 +9747,9 @@ export const qualityRouter = router({
           payload && typeof payload === "object" && !Array.isArray(payload)
             ? (payload as { fragileItemId?: unknown }).fragileItemId
             : null;
-        if (typeof fragileItemId === "number" && !isDeletedControlEntry(entry)) {
-          const inspectionAt = fragileInspectionCycleAt(entry);
+        if (typeof fragileItemId === "number" && !isDeletedControlEntry(entry) && contributesToFragileRoutine(entry)) {
+          const inspectionAt = qualifiedFragileCycleAt(entry, items);
+          if (!inspectionAt) return;
           const actualAt = fragileInspectionAt(entry);
           const latestActual = lastActualInspections.get(fragileItemId);
           if (!latestActual || actualAt > latestActual) lastActualInspections.set(fragileItemId, actualAt);
@@ -9740,14 +9761,8 @@ export const qualityRouter = router({
       const referenceDate = input?.referenceDate ?? new Date();
       const referenceDateKey = localDateKey(referenceDate);
       const plannedTask = input?.plannedTaskId
-        ? (await db.select().from(controlTasks).where(eq(controlTasks.id, input.plannedTaskId)).limit(1))[0]
-        : (
-            await db
-              .select()
-              .from(controlTasks)
-              .where(eq(controlTasks.module, "fragile_items"))
-              .orderBy(desc(controlTasks.dueAt))
-          ).find(task =>
+        ? tasks.find(task => task.id === input.plannedTaskId && task.module === "fragile_items")
+        : tasks.find(task =>
             task.area === "Plano do Dia" &&
             task.status !== "cancelled" &&
             !task.sourceEntryId &&
@@ -9757,13 +9772,15 @@ export const qualityRouter = router({
       const entriesForPlannedTask = plannedTask
         ? new Set(
             entries
-              .filter(entry => !isDeletedControlEntry(entry) && Number(entryPayload(entry).plannedTaskId) === plannedTask.id)
+              .filter(entry => !isDeletedControlEntry(entry) && contributesToFragileRoutine(entry) && entryMatchesPlannedTask(entry, plannedTask))
               .map(entry => Number(entryPayload(entry).fragileItemId))
           )
         : null;
-      const plannedItemIds = plannedTask && Array.isArray(plannedTask.plannedCoverage)
+      const plannedSlots = plannedTask ? (Array.isArray(plannedTask.plannedCoverage) ? plannedTask.plannedCoverage
+        : buildPlannedCoverage(plannedTask, entries, [], [], [], [], [], [], items)) : null;
+      const plannedItemIds = plannedSlots
         ? new Set(
-            plannedTask.plannedCoverage.flatMap(slot => {
+            plannedSlots.flatMap(slot => {
               try {
                 const parsed = JSON.parse(slot);
                 return Array.isArray(parsed) && parsed[0] === "fragile" && typeof parsed[1] === "number"
@@ -9777,21 +9794,14 @@ export const qualityRouter = router({
         : null;
       const activeFragileItemIds = new Set(items.filter(item => item.status === "active").map(item => item.id));
       if (plannedItemIds && !plannedTask?.catalogSnapshot) for (const id of Array.from(plannedItemIds)) if (!activeFragileItemIds.has(id)) plannedItemIds.delete(id);
+      const operationalItems = plannedTask ? fragileItemsForTask(plannedTask, items, entries) : items;
       const lastInspectionsBeforeReference = new Map<number, Date>();
       entries.forEach(entry => {
         const itemId = Number(entryPayload(entry).fragileItemId);
-        if (!Number.isInteger(itemId) || isDeletedControlEntry(entry) || localDateKey(fragileInspectionCycleAt(entry)) >= referenceDateKey) return;
-        const inspectionAt = fragileInspectionCycleAt(entry);
-          const actualAt = fragileInspectionAt(entry);
+        const inspectionAt = qualifiedFragileCycleAt(entry, operationalItems);
+        if (!Number.isInteger(itemId) || isDeletedControlEntry(entry) || !inspectionAt || localDateKey(inspectionAt) >= referenceDateKey) return;
         const current = lastInspectionsBeforeReference.get(itemId);
         if (!current || inspectionAt > current) lastInspectionsBeforeReference.set(itemId, inspectionAt);
-      });
-      const frozenPoints = plannedTask?.catalogSnapshot?.module === "fragile_items"
-        ? catalogPointsForFactory(plannedTask.catalogSnapshot, plannedTask.factoryId ?? 0) : [];
-      const frozenById = new Map(frozenPoints.map(point => [Number(point.id), point]));
-      const operationalItems = items.map(item => {
-        const point = frozenById.get(item.id);
-        return point ? { ...item, name: point.label, location: point.areas[0] ?? item.location, periodicity: point.periodicity ?? item.periodicity, status: "active" as const } : item;
       });
       const pendingCandidates = operationalItems
         .filter(
@@ -9809,20 +9819,22 @@ export const qualityRouter = router({
             lastInspectionAt,
             lastCycleAt,
             completedForPlannedTask,
-            dueAt: fragileInspectionDueDate(
+            dueAt: plannedTask ? new Date(plannedTask.dueAt) : fragileInspectionDueDate(
               item.periodicity,
               lastCycleAt,
-              referenceDate
+              referenceDate,
+              fragileCalendarSettings(item)
             ),
-            delayDays: fragileInspectionDelayDays(
+            delayDays: plannedTask ? Math.max(0, Math.round((Date.parse(`${referenceDateKey}T00:00:00Z`) - Date.parse(`${localDateKey(new Date(plannedTask.dueAt))}T00:00:00Z`)) / 86_400_000)) : fragileInspectionDelayDays(
               item.periodicity,
               lastCycleAt,
-              referenceDate
+              referenceDate,
+              fragileCalendarSettings(item)
             ),
           };
         })
         .filter(item => {
-          const pending = !item.completedForPlannedTask && (plannedItemIds ? plannedItemIds.has(item.id) : isFragileInspectionPending(item.periodicity, item.lastCycleAt, referenceDate));
+          const pending = !item.completedForPlannedTask && (plannedItemIds ? plannedItemIds.has(item.id) : isFragileInspectionPending(item.periodicity, item.lastCycleAt, referenceDate, fragileCalendarSettings(item)));
           return pending;
         })
       return pendingCandidates
@@ -9884,6 +9896,14 @@ export const qualityRouter = router({
             completedAt: entry.completedAt,
             registeredByName: entry.registeredByName,
             registeredByTitle: entry.registeredByTitle,
+            inspectionKind: payload.inspectionKind ?? (Number(payload.sourceEntryId) > 0 ? "followup" : "routine"),
+            routineDueDate: typeof payload.routineDueDate === "string" ? payload.routineDueDate : null,
+            plannedTaskId: typeof payload.plannedTaskId === "number" ? payload.plannedTaskId : null,
+            plannedDate: typeof payload.plannedDate === "string" ? payload.plannedDate : null,
+            actualVerificationDate: typeof payload.actualVerificationDate === "string" ? payload.actualVerificationDate : fragileInspectionOperationalDate(entry),
+            periodKey: typeof payload.periodKey === "string" ? payload.periodKey : null,
+            periodStart: typeof payload.periodStart === "string" ? payload.periodStart : null,
+            periodEnd: typeof payload.periodEnd === "string" ? payload.periodEnd : null,
             evidencePhotos,
           };
         });
@@ -11258,7 +11278,7 @@ export const qualityRouter = router({
         monthlyAssignments,
         monthlyAreaAssignments,
         monthlyAreaRows,
-        fragileCatalog,
+        nativeFragileCatalog,
       ] = await Promise.all([
         db.select().from(controlEntries),
         db.select().from(controlTasks),
@@ -11271,6 +11291,7 @@ export const qualityRouter = router({
         db.select().from(checklistAreas),
         db.select().from(fragileItems),
       ]);
+      const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, tasks, entries);
       const period = input?.period ?? "day";
       const referenceDate = input?.referenceDate ?? input?.startDate ?? new Date();
       const periodBounds = analyticsPeriodBounds(period, referenceDate, input?.startDate, input?.endDate);

@@ -11,6 +11,7 @@ import {
   controlCatalogVersions,
   fragileAreas,
   fragileItems,
+  qualityPinProfiles,
 } from "../drizzle/schema";
 import type { ControlCatalog } from "../shared/control-catalog";
 import { WEEKLY_CHECKLIST_ITEMS } from "../shared/weekly-checklist";
@@ -827,4 +828,124 @@ describe("router de configuração / auth PIN", () => {
       changedByProfileId: 9,
     });
   });
+});
+
+describe("configuração versionada de rotinas de quebráveis", () => {
+  function routineFixture() {
+    return fakeDatabase({
+      [getTableName(fragileAreas)]: [
+        { id: 13, name: "Embalagem", factoryId: 3, active: "true" },
+      ],
+      [getTableName(fragileItems)]: [
+        {
+          id: 51,
+          name: "Vidro",
+          location: "Embalagem",
+          factoryId: 3,
+          status: "active",
+          periodicity: "Q",
+          riskLevel: "2",
+          itemType: "Vidro",
+          routineAnchorDate: "2026-11-27",
+          routineEffectiveFrom: "2026-11-27",
+          anticipationBusinessDays: 0,
+          responsibleProfileId: 9,
+          substituteProfileId: 10,
+          referenceImageUrl: "https://example.test/ref.jpg",
+        },
+      ],
+      [getTableName(qualityPinProfiles)]: [
+        { id: 9, name: "Joana", role: "manager", active: "true" },
+        { id: 10, name: "Técnica", role: "technician", active: "true" },
+      ],
+    });
+  }
+  it("guarda a janela e responsáveis numa revisão sem perder referência, imagem ou versão anterior", async () => {
+    const fake = routineFixture();
+    const current = await getControlCatalog(fake.db, "fragile_items");
+    const frozen = snapshotForTask(current);
+    current.points[0].anticipationBusinessDays = 2;
+    const next = await saveControlCatalog(
+      fake.db,
+      {
+        catalog: current,
+        expectedRevision: 0,
+        reason: "Antecipação autorizada pela RQ",
+      },
+      actor
+    );
+    expect(next.revision).toBe(1);
+    expect(next.points[0]).toMatchObject({
+      routineAnchorDate: "2026-11-27",
+      responsibleProfileId: 9,
+      substituteProfileId: 10,
+      anticipationBusinessDays: 2,
+    });
+    expect(frozen.points[0].anticipationBusinessDays).toBe(0);
+    expect(fake.tables[getTableName(fragileItems)][0]).toMatchObject({
+      anticipationBusinessDays: 2,
+      responsibleProfileId: 9,
+      substituteProfileId: 10,
+      referenceImageUrl: "https://example.test/ref.jpg",
+    });
+    expect(fake.tables[getTableName(controlCatalogVersions)][0]).toMatchObject({
+      reason: "Antecipação autorizada pela RQ",
+      changedByName: "Joana",
+    });
+    expect(
+      fake.writes.some(
+        write =>
+          write.kind === "delete" && write.table === getTableName(fragileItems)
+      )
+    ).toBe(false);
+  });
+  it.each(["2026-02-30", "2026-13-01", "27/11/2026"])(
+    "rejeita data impossível %s",
+    async value => {
+      const fake = routineFixture();
+      const current = await getControlCatalog(fake.db, "fragile_items");
+      current.points[0].routineAnchorDate = value;
+      expect(() => validateControlCatalog(current, [1, 2, 3])).toThrow();
+    }
+  );
+  it.each([-1, 11, 1.5])("rejeita antecipação inválida %s", async value => {
+    const fake = routineFixture();
+    const current = await getControlCatalog(fake.db, "fragile_items");
+    current.points[0].anticipationBusinessDays = value;
+    expect(() => validateControlCatalog(current, [1, 2, 3])).toThrow();
+  });
+  it("impede atribuir responsável e substituto à mesma pessoa", async () => {
+    const fake = routineFixture();
+    const current = await getControlCatalog(fake.db, "fragile_items");
+    current.points[0].substituteProfileId = 9;
+    await expect(
+      saveControlCatalog(
+        fake.db,
+        { catalog: current, expectedRevision: 0, reason: "Rotina" },
+        actor
+      )
+    ).rejects.toThrow(/diferentes/);
+    expect(fake.writes).toHaveLength(0);
+  });
+  it.each(["inactive", "viewer", "missing"])(
+    "rejeita responsável indisponível %s sem escrita",
+    async mode => {
+      const fake = routineFixture();
+      if (mode === "missing")
+        fake.tables[getTableName(qualityPinProfiles)] = [];
+      if (mode === "inactive")
+        fake.tables[getTableName(qualityPinProfiles)][0].active = "false";
+      if (mode === "viewer")
+        fake.tables[getTableName(qualityPinProfiles)][0].role = "viewer";
+      const current = await getControlCatalog(fake.db, "fragile_items");
+      await expect(
+        saveControlCatalog(
+          fake.db,
+          { catalog: current, expectedRevision: 0, reason: "Rotina" },
+          actor
+        )
+      ).rejects.toThrow(/ativos/);
+      expect(fake.writes).toHaveLength(0);
+    }
+  );
 });

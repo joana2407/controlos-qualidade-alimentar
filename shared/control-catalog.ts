@@ -13,6 +13,11 @@ export type CatalogPoint = {
   vehicleLimit?: number;
   method?: "rapid" | "elisa";
   periodicity?: "D" | "S" | "Q" | "M";
+  routineAnchorDate?: string | null;
+  routineEffectiveFrom?: string | null;
+  anticipationBusinessDays?: number;
+  responsibleProfileId?: number | null;
+  substituteProfileId?: number | null;
   riskLevel?: 1 | 2 | 3;
   itemType?: string;
   implementedControls?: string;

@@ -890,3 +890,64 @@ describe("estados e validações da configuração", () => {
     );
   });
 });
+
+describe("campos de rotina fixa no painel central RQ", () => {
+  it("edita referência quinzenal, início e antecipação sem mudar o ID estável", () => {
+    const catalog = scopedFixture("fragile_items", {
+      periodicity: "Q",
+      riskLevel: 2,
+      itemType: "Vidro",
+    });
+    catalog.areas[0].factoryIds = [1];
+    catalog.points[0].factoryIds = [1];
+    mocks.catalogs.fragile_items = catalog;
+    window.history.replaceState({}, "", "/configuration?control=fragile_items");
+    render(<ControlConfigurationPanel />);
+    const dialog = editPoint("Critério existente");
+    fireEvent.change(
+      within(dialog).getByLabelText("Referência do fecho quinzenal"),
+      { target: { value: "2026-11-27" } }
+    );
+    fireEvent.change(
+      within(dialog).getByLabelText("Início das novas rotinas"),
+      { target: { value: "2026-11-27" } }
+    );
+    fireEvent.change(
+      within(dialog).getByLabelText("Antecipação autorizada (dias úteis)"),
+      { target: { value: "2" } }
+    );
+    expect(
+      within(dialog).getByLabelText("Responsável pela rotina")
+    ).toBeTruthy();
+    expect(within(dialog).getByLabelText("Substituto")).toBeTruthy();
+    apply();
+    saveDraft();
+    expect(mocks.mutate.mock.lastCall?.[0].catalog.points[0]).toMatchObject({
+      id: "stable-point",
+      routineAnchorDate: "2026-11-27",
+      routineEffectiveFrom: "2026-11-27",
+      anticipationBusinessDays: 2,
+    });
+  });
+  it("avisa de datas inválidas, antecipação fora de limite e substituto igual ao responsável", () => {
+    const catalog = scopedFixture("fragile_items", {
+      periodicity: "M",
+      riskLevel: 2,
+      itemType: "Vidro",
+    });
+    catalog.areas[0].factoryIds = [1];
+    catalog.points[0].factoryIds = [1];
+    Object.assign(catalog.points[0], {
+      routineAnchorDate: "2026-02-30",
+      anticipationBusinessDays: 11,
+      responsibleProfileId: 9,
+      substituteProfileId: 9,
+    });
+    const errors = controlConfigurationErrors(catalog, mocks.factories);
+    expect(errors.some(error => /data de rotina válida/.test(error))).toBe(
+      true
+    );
+    expect(errors.some(error => /entre 0 e 10/.test(error))).toBe(true);
+    expect(errors.some(error => /devem ser diferentes/.test(error))).toBe(true);
+  });
+});

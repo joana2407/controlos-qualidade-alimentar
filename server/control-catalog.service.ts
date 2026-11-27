@@ -12,6 +12,7 @@ import {
   fragileItems,
   controlTasks,
   controlCatalogVersions,
+  qualityPinProfiles,
 } from "../drizzle/schema";
 import {
   CONFIGURABLE_CONTROL_MODULES,
@@ -354,14 +355,16 @@ export async function getControlCatalog(
       .from(areas)
       .where(eq(areas.group, module === "bphf" ? "bphf" : "metal"))
       .orderBy(areas.id);
-    catalog.areas = rows.filter(row => row.group === (module === "bphf" ? "bphf" : "metal")).map(row =>
-      plainArea(
-        String(row.id),
-        row.name,
-        scope(row.factoryId, allFactories),
-        row.active === "true"
-      )
-    );
+    catalog.areas = rows
+      .filter(row => row.group === (module === "bphf" ? "bphf" : "metal"))
+      .map(row =>
+        plainArea(
+          String(row.id),
+          row.name,
+          scope(row.factoryId, allFactories),
+          row.active === "true"
+        )
+      );
     if (module === "metal_detectors") {
       catalog.points = catalog.areas.map(area =>
         plainPoint(
@@ -492,6 +495,11 @@ export async function getControlCatalog(
         {
           active: item.status === "active",
           periodicity: item.periodicity,
+          routineAnchorDate: item.routineAnchorDate ?? null,
+          routineEffectiveFrom: item.routineEffectiveFrom ?? null,
+          anticipationBusinessDays: item.anticipationBusinessDays ?? 0,
+          responsibleProfileId: item.responsibleProfileId ?? null,
+          substituteProfileId: item.substituteProfileId ?? null,
           riskLevel: Number(item.riskLevel) as 1 | 2 | 3,
           itemType: item.itemType,
         }
@@ -525,6 +533,15 @@ const factoryIdsSchema = z
   .min(1)
   .max(100);
 const idSchema = z.string().trim().min(1).max(240);
+const routineDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine(value => {
+    const date = new Date(`${value}T12:00:00.000Z`);
+    return (
+      !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
+    );
+  }, "Indique uma data de calendário válida.");
 export const controlCatalogSchema = z
   .object({
     module: z.enum(CONFIGURABLE_CONTROL_MODULES),
@@ -556,6 +573,26 @@ export const controlCatalogSchema = z
             vehicleLimit: z.number().finite().min(-100).max(200).optional(),
             method: z.enum(["rapid", "elisa"]).optional(),
             periodicity: z.enum(["D", "S", "Q", "M"]).optional(),
+            routineAnchorDate: routineDateSchema.nullable().optional(),
+            routineEffectiveFrom: routineDateSchema.nullable().optional(),
+            anticipationBusinessDays: z
+              .number()
+              .int()
+              .min(0)
+              .max(10)
+              .optional(),
+            responsibleProfileId: z
+              .number()
+              .int()
+              .positive()
+              .nullable()
+              .optional(),
+            substituteProfileId: z
+              .number()
+              .int()
+              .positive()
+              .nullable()
+              .optional(),
             riskLevel: z
               .union([z.literal(1), z.literal(2), z.literal(3)])
               .optional(),
@@ -690,6 +727,14 @@ export function validateControlCatalog(
       point.periodicity ??= "M";
       point.riskLevel ??= 2;
       point.itemType ??= "Outro";
+      point.anticipationBusinessDays ??= 0;
+      if (
+        point.responsibleProfileId &&
+        point.responsibleProfileId === point.substituteProfileId
+      )
+        invalid(
+          "O responsável e o substituto da rotina devem ser pessoas diferentes."
+        );
       if (!["Vidro", "Plástico rígido", "Outro"].includes(point.itemType))
         invalid("Tipo de quebrável inválido.");
       if (
@@ -1030,29 +1075,30 @@ async function applyNativeCatalog(
         .delete(checklistItemAreas)
         .where(eq(checklistItemAreas.checklistItemId, id));
       if (point.factoryIds.length)
-        await db
-          .insert(checklistItemFactories)
-          .values(
-            point.factoryIds.map(factoryId => ({
-              checklistItemId: id!,
-              factoryId,
-            }))
-          );
+        await db.insert(checklistItemFactories).values(
+          point.factoryIds.map(factoryId => ({
+            checklistItemId: id!,
+            factoryId,
+          }))
+        );
       if (point.areaIds.length)
-        await db
-          .insert(checklistItemAreas)
-          .values(
-            point.areaIds.map(areaId => ({
-              checklistItemId: id!,
-              checklistAreaId: Number(areaId),
-            }))
-          );
+        await db.insert(checklistItemAreas).values(
+          point.areaIds.map(areaId => ({
+            checklistItemId: id!,
+            checklistAreaId: Number(areaId),
+          }))
+        );
     } else {
       const values = {
         name: point.label,
         location,
         factoryId: point.factoryIds.length === 1 ? point.factoryIds[0] : null,
         periodicity: point.periodicity ?? ("M" as const),
+        routineAnchorDate: point.routineAnchorDate ?? null,
+        routineEffectiveFrom: point.routineEffectiveFrom ?? null,
+        anticipationBusinessDays: point.anticipationBusinessDays ?? 0,
+        responsibleProfileId: point.responsibleProfileId ?? null,
+        substituteProfileId: point.substituteProfileId ?? null,
         riskLevel: String(point.riskLevel ?? 2) as "1" | "2" | "3",
         itemType: (point.itemType ?? "Outro") as
           | "Vidro"
@@ -1121,6 +1167,33 @@ export async function saveControlCatalog(
         preserveRemoved(current, input.catalog),
         factoryIds
       );
+      if (proposed.module === "fragile_items") {
+        const assignedIds = new Set(
+          proposed.points
+            .filter(point => point.active)
+            .flatMap(point =>
+              [point.responsibleProfileId, point.substituteProfileId].filter(
+                (id): id is number => Boolean(id)
+              )
+            )
+        );
+        if (assignedIds.size) {
+          const profiles = await tx.select().from(qualityPinProfiles);
+          for (const id of Array.from(assignedIds)) {
+            if (
+              !profiles.some(
+                profile =>
+                  profile.id === id &&
+                  profile.active === "true" &&
+                  profile.role !== "viewer"
+              )
+            )
+              invalid(
+                "Selecione responsáveis e substitutos ativos com autorização de preenchimento."
+              );
+          }
+        }
+      }
       await freezeUnversionedTasks(tx, current);
       const next = await applyNativeCatalog(tx, current, proposed, actor);
       // IDs can change only through native auto-increment materialisation; validate
@@ -1129,17 +1202,15 @@ export async function saveControlCatalog(
       next.revision = current.revision + 1;
       // Append-only version insert. The unique (module, revision) key is the cross-process
       // optimistic concurrency guard; a loser rolls back snapshots AND native writes.
-      await tx
-        .insert(controlCatalogVersions)
-        .values({
-          module: next.module,
-          revision: next.revision,
-          catalog: snapshotForTask(next),
-          reason: input.reason.trim(),
-          changedByProfileId: actor.profileId,
-          changedByName: actor.name,
-          changedBy: actor.openId,
-        });
+      await tx.insert(controlCatalogVersions).values({
+        module: next.module,
+        revision: next.revision,
+        catalog: snapshotForTask(next),
+        reason: input.reason.trim(),
+        changedByProfileId: actor.profileId,
+        changedByName: actor.name,
+        changedBy: actor.openId,
+      });
       return snapshotForTask(next);
     });
   } catch (error) {

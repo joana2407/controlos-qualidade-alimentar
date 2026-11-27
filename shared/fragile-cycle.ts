@@ -1,38 +1,39 @@
-import { lisbonCalendarDateToUtc, lisbonDateInputValue } from "./lisbon-time";
+import { lisbonCalendarDateToUtc } from "./lisbon-time";
+import {
+  fragileRoutineCalendarDateKey,
+  isFragileRoutineEntry,
+} from "./fragile-routine";
 
 export type FragileInspectionCycleEntry = {
   completedAt: Date;
   payload?: unknown;
 };
 
-/** Aceita dias de calendário ou instantes, sempre no calendário de Lisboa. */
-function calendarDateKey(value: unknown): string | null {
-  if (typeof value !== "string" && !(value instanceof Date)) return null;
-  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    const parsed = new Date(`${value}T12:00:00.000Z`);
-    // Date normaliza silenciosamente dias impossíveis, como 30/02.
-    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
-      ? value
-      : null;
-  }
-  const parsed = value instanceof Date ? value : new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : lisbonDateInputValue(parsed);
-}
-
 /**
  * Referência do ciclo cumprido, distinta da data efetiva da inspeção.
- * Um registo tardio ou antecipado pertence à data da tarefa original e não
- * reinicia o calendário. Só os registos legados sem data planeada recorrem
- * à data efetiva, ou, em último recurso, à data de conclusão.
- * A hora neutra devolvida preserva o dia em Lisboa, incluindo mudanças DST.
+ * Rotinas novas usam a data canónica validada; planos legados conservam a data
+ * original, mesmo cedo/tarde. Para mapas de cumprimento, filtrar primeiro com
+ * isFragileRoutineEntry/fragileRoutineEntryDueDate: um adicional não é rotina.
  */
-export function fragileInspectionCycleReference(entry: FragileInspectionCycleEntry): Date {
-  const payload = entry.payload && typeof entry.payload === "object" && !Array.isArray(entry.payload)
-    ? entry.payload as Record<string, unknown>
-    : {};
-  const key = calendarDateKey(payload.plannedDate)
-    ?? calendarDateKey(payload.actualVerificationDate)
-    ?? lisbonDateInputValue(entry.completedAt);
+export function fragileInspectionCycleReference(
+  entry: FragileInspectionCycleEntry
+): Date {
+  const payload =
+    entry.payload &&
+    typeof entry.payload === "object" &&
+    !Array.isArray(entry.payload)
+      ? (entry.payload as Record<string, unknown>)
+      : {};
+  const routineDueDate = isFragileRoutineEntry(entry)
+    ? fragileRoutineCalendarDateKey(payload.routineDueDate)
+    : null;
+  const key =
+    routineDueDate ??
+    fragileRoutineCalendarDateKey(payload.plannedDate) ??
+    fragileRoutineCalendarDateKey(payload.actualVerificationDate) ??
+    fragileRoutineCalendarDateKey(entry.completedAt);
+  if (!key)
+    throw new RangeError("A inspeção não contém uma data válida de Lisboa.");
   return lisbonCalendarDateToUtc(key);
 }
 

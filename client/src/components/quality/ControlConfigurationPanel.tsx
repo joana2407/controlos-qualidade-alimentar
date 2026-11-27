@@ -58,6 +58,7 @@ const SELECT_CLASS =
   "h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:opacity-50";
 const ACTION_CLASS = "bg-teal-700 text-white hover:bg-teal-800";
 type Factory = { id: number; name: string };
+type RoutineProfile = { id: number; name: string; role?: string };
 type Editor =
   | { kind: "area"; item: CatalogArea; original: CatalogArea | null }
   | { kind: "point"; item: CatalogPoint; original: CatalogPoint | null };
@@ -237,6 +238,36 @@ export function controlConfigurationErrors(
     )
       errors.push(`Indique periodicidade, risco e tipo de «${point.label}».`);
     if (catalog.module === "fragile_items") {
+      for (const value of [
+        point.routineAnchorDate,
+        point.routineEffectiveFrom,
+      ]) {
+        if (!value) continue;
+        const parsed = new Date(`${value}T12:00:00.000Z`);
+        if (
+          !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
+          Number.isNaN(parsed.getTime()) ||
+          parsed.toISOString().slice(0, 10) !== value
+        )
+          errors.push(
+            `Indique uma data de rotina válida para «${point.label}».`
+          );
+      }
+      if (
+        !Number.isInteger(point.anticipationBusinessDays ?? 0) ||
+        (point.anticipationBusinessDays ?? 0) < 0 ||
+        (point.anticipationBusinessDays ?? 0) > 10
+      )
+        errors.push(
+          `A antecipação de «${point.label}» deve ser entre 0 e 10 dias úteis.`
+        );
+      if (
+        point.responsibleProfileId &&
+        point.responsibleProfileId === point.substituteProfileId
+      )
+        errors.push(
+          `O responsável e o substituto de «${point.label}» devem ser diferentes.`
+        );
       if (
         !["Vidro", "Plástico rígido", "Outro"].includes(
           point.itemType ?? "Outro"
@@ -424,6 +455,7 @@ function ManagerControlConfiguration() {
           module={module}
           factories={factories}
           factoryId={factoryId}
+          routineProfiles={metadata.data?.collaborators ?? []}
           onDirtyChange={setDirty}
           onBusyChange={setBusy}
         />
@@ -436,12 +468,14 @@ function ModuleCatalogEditor({
   module,
   factories,
   factoryId,
+  routineProfiles,
   onDirtyChange,
   onBusyChange,
 }: {
   module: ConfigurableControlModule;
   factories: Factory[];
   factoryId: number;
+  routineProfiles: RoutineProfile[];
   onDirtyChange: (dirty: boolean) => void;
   onBusyChange: (busy: boolean) => void;
 }) {
@@ -1443,6 +1477,133 @@ function ModuleCatalogEditor({
                           <option value="Outro">Outro</option>
                         </select>
                       </div>
+                      <div className="rounded-xl border border-teal-100 bg-teal-50 p-3 text-sm text-teal-950 sm:col-span-2">
+                        Semanal: último dia útil da semana. Quinzenal: fecho de
+                        cada ciclo fixo de duas semanas. Mensal: último dia útil
+                        do mês. Verificações adicionais não dispensam nem
+                        deslocam a rotina.
+                      </div>
+                      {editor.item.periodicity === "Q" && (
+                        <div className="space-y-1">
+                          <Label htmlFor="control-editor-routine-anchor">
+                            Referência do fecho quinzenal
+                          </Label>
+                          <Input
+                            id="control-editor-routine-anchor"
+                            type="date"
+                            value={editor.item.routineAnchorDate ?? ""}
+                            onChange={event =>
+                              updatePoint({
+                                routineAnchorDate: event.target.value || null,
+                              })
+                            }
+                          />
+                          <p className="text-xs text-muted-foreground">
+                            Escolha a semana de fecho do primeiro ciclo; os
+                            seguintes mantêm intervalos fixos de duas semanas.
+                          </p>
+                        </div>
+                      )}
+                      <div className="space-y-1">
+                        <Label htmlFor="control-editor-routine-effective">
+                          Início das novas rotinas
+                        </Label>
+                        <Input
+                          id="control-editor-routine-effective"
+                          type="date"
+                          value={editor.item.routineEffectiveFrom ?? ""}
+                          onChange={event =>
+                            updatePoint({
+                              routineEffectiveFrom: event.target.value || null,
+                            })
+                          }
+                        />
+                        <p className="text-xs text-muted-foreground">
+                          Sem valor: desde a ativação da regra ou criação do
+                          ponto, o que for posterior. Planos publicados
+                          anteriores mantêm-se.
+                        </p>
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="control-editor-routine-anticipation">
+                          Antecipação autorizada (dias úteis)
+                        </Label>
+                        <Input
+                          id="control-editor-routine-anticipation"
+                          type="number"
+                          min={0}
+                          max={10}
+                          step={1}
+                          value={editor.item.anticipationBusinessDays ?? 0}
+                          onChange={event =>
+                            updatePoint({
+                              anticipationBusinessDays: Number(
+                                event.target.value
+                              ),
+                            })
+                          }
+                        />
+                        <p className="text-xs text-muted-foreground">
+                          0: apenas no vencimento ou posteriormente. Só a RQ
+                          pode alterar esta janela.
+                        </p>
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="control-editor-routine-responsible">
+                          Responsável pela rotina
+                        </Label>
+                        <select
+                          id="control-editor-routine-responsible"
+                          className={SELECT_CLASS}
+                          value={editor.item.responsibleProfileId ?? ""}
+                          onChange={event =>
+                            updatePoint({
+                              responsibleProfileId: event.target.value
+                                ? Number(event.target.value)
+                                : null,
+                            })
+                          }
+                        >
+                          <option value="">A atribuir no planeamento</option>
+                          {routineProfiles
+                            .filter(profile => profile.role !== "viewer")
+                            .map(profile => (
+                              <option key={profile.id} value={profile.id}>
+                                {profile.name}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="control-editor-routine-substitute">
+                          Substituto
+                        </Label>
+                        <select
+                          id="control-editor-routine-substitute"
+                          className={SELECT_CLASS}
+                          value={editor.item.substituteProfileId ?? ""}
+                          onChange={event =>
+                            updatePoint({
+                              substituteProfileId: event.target.value
+                                ? Number(event.target.value)
+                                : null,
+                            })
+                          }
+                        >
+                          <option value="">Sem substituto definido</option>
+                          {routineProfiles
+                            .filter(
+                              profile =>
+                                profile.role !== "viewer" &&
+                                profile.id !== editor.item.responsibleProfileId
+                            )
+                            .map(profile => (
+                              <option key={profile.id} value={profile.id}>
+                                {profile.name}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
                     </div>
                   )}
                   {module === "food_defense" && (
@@ -1633,7 +1794,7 @@ function pointParameters(
   if (module === "internal_analysis")
     return `Método: ${point.method === "elisa" ? "ELISA" : point.method === "rapid" ? "Teste rápido" : "Não definido"}`;
   if (module === "fragile_items")
-    return `Tipo: ${point.itemType || "—"} · Periodicidade: ${point.periodicity ?? "—"} · Risco: ${point.riskLevel ?? "—"}`;
+    return `Tipo: ${point.itemType || "—"} · Periodicidade: ${point.periodicity ?? "—"} · Risco: ${point.riskLevel ?? "—"} · Vencimento: ${point.periodicity === "M" ? "último dia útil do mês" : point.periodicity === "Q" ? `último dia útil do ciclo quinzenal${point.routineAnchorDate ? ` (referência ${point.routineAnchorDate})` : ""}` : point.periodicity === "S" ? "último dia útil da semana" : "cada dia útil"} · Antecipação: ${point.anticipationBusinessDays ?? 0} dias úteis`;
   if (module === "food_defense")
     return `Controlos implementados: ${point.implementedControls || "Não definidos"}`;
   return "";

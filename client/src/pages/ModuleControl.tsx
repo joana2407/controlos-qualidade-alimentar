@@ -2797,6 +2797,8 @@ export default function ModuleControl() {
       utils.quality.listTasks.invalidate();
       utils.quality.dailyControlResults?.invalidate?.();
       utils.quality.fragileInspectionHistory?.invalidate?.();
+      utils.quality.fragileRoutineCoverage?.invalidate?.();
+      utils.quality.listFragileItems.invalidate();
       toast[data.critical ? "error" : "success"](
         data.critical
           ? "Incidência crítica registada. Crie uma Não Conformidade no formulário próprio se necessário."
@@ -2807,6 +2809,10 @@ export default function ModuleControl() {
   });
   if (!config) return <div className="p-8">Módulo não encontrado.</div>;
   const withRetroactiveJustification = (input: any) => {
+    // O diálogo das rotinas identifica explicitamente o período e a data real.
+    // Nunca aplicar a justificação/data do plano atualmente aberto a outro ciclo
+    // ou a uma inspeção adicional, que não pode consumir esse plano.
+    if (module === "fragile_items" && ["routine", "additional", "followup"].includes(input.payload?.inspectionKind)) return input;
     if (!authorization.data?.isPreviousPending) return input;
     if (!retroactiveReason) {
       toast.error(
@@ -2833,11 +2839,12 @@ export default function ModuleControl() {
     mutate: (input: any, options?: Parameters<typeof createEntry.mutate>[1]) => {
       const datedInput = withRetroactiveJustification(input);
       if (!datedInput) return;
-      const taskInput = datedInput.plannedTaskId ?? authorization.data?.taskId
+      const explicitFragileKind = module === "fragile_items" && ["routine", "additional", "followup"].includes(datedInput.payload?.inspectionKind);
+      const scopedTaskId = datedInput.plannedTaskId ?? (explicitFragileKind ? undefined : authorization.data?.taskId);
+      const taskInput = scopedTaskId
         ? {
             ...datedInput,
-            plannedTaskId:
-              datedInput.plannedTaskId ?? authorization.data?.taskId,
+            plannedTaskId: scopedTaskId,
           }
         : datedInput;
       if (isSharedControl) return createEntry.mutate(taskInput, options);
@@ -2850,11 +2857,12 @@ export default function ModuleControl() {
     mutateAsync: async (input: any) => {
       const datedInput = withRetroactiveJustification(input);
       if (!datedInput) throw new Error("Justificação retroativa obrigatória");
-      const taskInput = datedInput.plannedTaskId ?? authorization.data?.taskId
+      const explicitFragileKind = module === "fragile_items" && ["routine", "additional", "followup"].includes(datedInput.payload?.inspectionKind);
+      const scopedTaskId = datedInput.plannedTaskId ?? (explicitFragileKind ? undefined : authorization.data?.taskId);
+      const taskInput = scopedTaskId
         ? {
             ...datedInput,
-            plannedTaskId:
-              datedInput.plannedTaskId ?? authorization.data?.taskId,
+            plannedTaskId: scopedTaskId,
           }
         : datedInput;
       if (isSharedControl) return createEntry.mutateAsync(taskInput);
@@ -2934,7 +2942,7 @@ export default function ModuleControl() {
     );
   if (
     authorization.isLoading ||
-    (authorization.data && !authorization.data.allowed)
+    (authorization.data && !authorization.data.allowed && module !== "fragile_items")
   )
     return (
       <ControlOperationalDateContext.Provider
@@ -6763,15 +6771,18 @@ function currentTaskMonth(value: Date | string) { return currentTaskDate(value).
 export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, pendingTasks = [], pendingTasksLoading = false, registrationAllowed = true, authorizationLoading = false, authorizationReason }: any) {
   const { factories, factoryId, setFactoryId } = useControlFactory();
   const { canManage } = useQualityAccess();
-  const { dateKey } = useControlOperationalDate();
+  const operationalDateScope = useControlOperationalDate();
+  const { dateKey } = operationalDateScope;
   const pendingCycles = (pendingTasks as PendingControlTask[]).filter(task => !task.isFollowUp);
   const selectedCycle = pendingCycles.find(task => task.id === plannedTaskId)
     ?? pendingCycles.find(task => String(task.factoryId) === factoryId && currentTaskMonth(task.dueAt) === currentTaskMonth(dateFromOperationalDateKey(dateKey)));
   const snapshotTaskId = plannedTaskId ?? selectedCycle?.id;
   const catalog = useControlCatalog("monthly_checklist", snapshotTaskId);
+  const cycleDateKey = currentTaskDate(referenceDate ?? selectedCycle?.dueAt ?? dateFromOperationalDateKey(dateKey));
+  const cycleMonth = cycleDateKey.slice(0, 7);
   const monthlyProgressInput = useMemo(
-    () => ({ date: dateFromOperationalDateKey(dateKey) }),
-    [dateKey]
+    () => ({ date: dateFromOperationalDateKey(cycleDateKey) }),
+    [cycleDateKey]
   );
   const monthlyFactories = factories.filter(factory =>
     [1, 2, 3].includes(factory.id)
@@ -6790,13 +6801,77 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
   const selectedFactoryProgress = monthlyProgress.data?.find(
     item => item.factoryId === Number(factoryId)
   );
+  // Do not filter by completion date/task id: historical daily plans of the
+  // same factory/month form one canonical cycle, including later registrations.
+  const historyInput = useMemo(() => ({ module: "monthly_checklist" as const,
+    factoryId: Number(factoryId) || undefined }), [factoryId]);
+  const history = trpc.quality.reports.useQuery(historyInput, { enabled: Boolean(factoryId) });
   const utils = trpc.useUtils();
   const [area, setArea] = useState("");
-  const [results, setResults] = useState<Record<number, Result | "">>({});
-  const [notes, setNotes] = useState<Record<number, string>>({});
-  const [evidenceByItem, setEvidenceByItem] = useState<
-    Record<number, VerificationEvidencePhoto[]>
-  >({});
+  const scope = JSON.stringify([factoryId, snapshotTaskId ?? null, cycleMonth, catalog.query.data?.revision ?? null]);
+  const slotKey = (itemId: number, itemArea: string) => JSON.stringify(["monthly", itemId, itemArea]);
+  type SavedPoint = { itemId: number; area: string; result: Result; notes: string | null };
+  type DraftState = { scope: string; results: Record<string, Result>; notes: Record<string, string>;
+    evidence: Record<string, VerificationEvidencePhoto[]>; saved: Record<string, SavedPoint> };
+  const [draft, setDraft] = useState<DraftState>({ scope, results: {}, notes: {}, evidence: {}, saved: {} });
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const latestScope = useRef(scope);
+  const [saveError, setSaveError] = useState("");
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const locked = saving || createEntry.isPending;
+  const guardFactoryChange = (value: string) => {
+    if (!savingRef.current && !createEntry.isPending) setFactoryId(value);
+  };
+  const guardAreaChange = (value: string) => {
+    if (!savingRef.current && !createEntry.isPending) setArea(value);
+  };
+  useEffect(() => {
+    latestScope.current = scope;
+    setDraft(current => current.scope === scope ? current : { scope, results: {}, notes: {}, evidence: {}, saved: {} });
+    setSaveError("");
+    setNeedsRefresh(false);
+  }, [scope]);
+  const results = draft.scope === scope ? draft.results : {};
+  const notes = draft.scope === scope ? draft.notes : {};
+  const evidenceByItem = draft.scope === scope ? draft.evidence : {};
+  const localSaved = draft.scope === scope ? draft.saved : {};
+  const expectedSlots = useMemo(() => new Set(operationalItems.flatMap(item =>
+    item.areaNames.map(itemArea => slotKey(item.id, itemArea)))), [operationalItems]);
+  const serverSaved = useMemo(() => {
+    const points = new Map<string, SavedPoint>();
+    // Most recent verification wins. Original dates/payloads remain untouched.
+    [...(history.data?.filteredEntries ?? [])].sort((left, right) =>
+      new Date(right.completedAt).getTime() - new Date(left.completedAt).getTime() || right.id - left.id
+    ).forEach(entry => {
+      const payload = (entry.payload ?? {}) as Record<string, any>;
+      const plannedDate = typeof payload.plannedDate === "string" && !Number.isNaN(new Date(payload.plannedDate).getTime())
+        ? currentTaskDate(payload.plannedDate)
+        : typeof payload.actualVerificationDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(payload.actualVerificationDate)
+          ? payload.actualVerificationDate : currentTaskDate(entry.completedAt);
+      if (entry.module !== "monthly_checklist" || entry.factoryId !== Number(factoryId) ||
+        plannedDate.slice(0, 7) !== cycleMonth || payload.recordLifecycle?.status === "deleted" ||
+        Number(payload.followUpTaskId) > 0 || Number(payload.sourceEntryId) > 0 ||
+        !["C", "NC", "N/A"].includes(entry.result ?? "")) return;
+      const itemId = Number(payload.checklistItemId);
+      const key = slotKey(itemId, entry.area);
+      if (expectedSlots.has(key) && !points.has(key))
+        points.set(key, { itemId, area: entry.area, result: entry.result as Result, notes: entry.notes });
+    });
+    return points;
+  }, [history.data?.filteredEntries, factoryId, cycleMonth, expectedSlots]);
+  const saved = useMemo(() => {
+    const points = new Map(serverSaved);
+    Object.entries(localSaved).forEach(([key, point]) => { if (expectedSlots.has(key)) points.set(key, point); });
+    return points;
+  }, [serverSaved, localSaved, expectedSlots]);
+  const updateDraft = (key: string, changes: { result?: Result; notes?: string; evidence?: VerificationEvidencePhoto[] }) => {
+    if (savingRef.current || createEntry.isPending || saved.has(key)) return;
+    setDraft(current => current.scope !== scope ? current : { ...current,
+      results: changes.result ? { ...current.results, [key]: changes.result } : current.results,
+      notes: changes.notes !== undefined ? { ...current.notes, [key]: changes.notes } : current.notes,
+      evidence: changes.evidence !== undefined ? { ...current.evidence, [key]: changes.evidence } : current.evidence });
+  };
   const [manageOpen, setManageOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<any>(null);
@@ -6868,7 +6943,7 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
   useEffect(() => {
     if (
       monthlyFactories.length &&
-      !monthlyFactories.some(factory => String(factory.id) === factoryId)
+      !monthlyFactories.some(factory => String(factory.id) === factoryId) && !savingRef.current
     )
       setFactoryId(String(monthlyFactories[0].id));
   }, [factoryId, monthlyFactories, setFactoryId]);
@@ -6883,19 +6958,38 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
     );
   }, [checklistAreas.data, items.data]);
   const areas = useMemo(() => Array.from(new Set(operationalItems.flatMap(item => item.areaNames))), [operationalItems]);
-  useEffect(() => { setResults({}); setNotes({}); setEvidenceByItem({}); }, [factoryId, plannedTaskId]);
   useEffect(() => {
-    if (areas.length && !areas.includes(area)) setArea(areas[0]);
+    if (!savingRef.current && !areas.includes(area)) setArea(areas[0] ?? "");
   }, [area, areas]);
   const grouped = operationalItems.filter(item =>
     (item.areaNames ?? [item.area]).includes(area)
   );
+  const resultFor = (itemId: number, itemArea = area) => saved.get(slotKey(itemId, itemArea))?.result ?? results[slotKey(itemId, itemArea)];
+  const serverAreaProgress = new Map(selectedFactoryProgress?.areas?.map(areaProgress => [areaProgress.areaName, {
+    ...areaProgress, label: areaProgress.minimumMet ? "Concluída" : "Pendente",
+  }] as const) ?? []);
+  const areaProgressByName = new Map(areas.map(itemArea => {
+    const status = serverAreaProgress.get(itemArea);
+    const total = status?.total ?? operationalItems.filter(item => item.areaNames.includes(itemArea)).length;
+    const persisted = Array.from(saved.values()).filter(point => point.area === itemArea).length;
+    const completed = Math.min(total, Math.max(persisted, status?.completed ?? 0));
+    return [itemArea, { total, completed, done: total > 0 && completed === total }] as const;
+  }));
+  const orderedAreas = [...areas.filter(itemArea => !areaProgressByName.get(itemArea)?.done),
+    ...areas.filter(itemArea => areaProgressByName.get(itemArea)?.done)];
+  const selectedAreaProgress = areaProgressByName.get(area);
+  const ncCountByArea = new Map(areas.map(itemArea => [itemArea, operationalItems.filter(item =>
+    item.areaNames.includes(itemArea) && resultFor(item.id, itemArea) === "NC").length]));
+  const remaining = grouped.filter(item => !saved.has(slotKey(item.id, area)));
+  const expected = selectedFactoryProgress?.total ?? expectedSlots.size;
+  const completedTotal = Math.min(expected, Math.max(saved.size, selectedFactoryProgress?.completed ?? 0));
+  const coverage = expected ? Math.round(completedTotal / expected * 100) : 0;
   const applicable = grouped.filter(
-    item => results[item.id] && results[item.id] !== "N/A"
+    item => resultFor(item.id) && resultFor(item.id) !== "N/A"
   );
   const conformity = applicable.length
     ? Math.round(
-        (applicable.filter(item => results[item.id] === "C").length /
+        (applicable.filter(item => resultFor(item.id) === "C").length /
           applicable.length) *
           100
       )
@@ -6967,66 +7061,101 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
   };
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (savingRef.current || createEntry.isPending) return;
     if (!registrationAllowed || authorizationLoading) return toast.error(authorizationReason ?? "A autorização do ciclo mensal ainda não foi confirmada.");
     if (!catalog.requireReady()) return;
-    if (!grouped.length) return;
-    if (grouped.some(item => !results[item.id]))
+    if (!factoryId) return toast.error("Selecione a fábrica.");
+    if (history.isLoading || history.isError || monthlyProgress.isLoading || monthlyProgress.isError || needsRefresh)
+      return toast.error("Atualize o progresso do ciclo mensal antes de guardar.");
+    if (!remaining.length) return;
+    if (remaining.some(item => !results[slotKey(item.id, area)]))
       return toast.error(
         "Escolha explicitamente C, NC ou N/A em todos os pontos antes de concluir."
       );
-    if (
-      grouped.some(item => results[item.id] === "NC" && !notes[item.id]?.trim())
-    )
+    if (remaining.some(item => results[slotKey(item.id, area)] === "NC" && !notes[slotKey(item.id, area)]?.trim()))
       return toast.error("Inclua observações em todos os pontos NC.");
-    await Promise.all(
-      grouped.map(item => {
-        const result = results[item.id] as Result;
-        return createEntry.mutateAsync({
+    if (remaining.some(item => (notes[slotKey(item.id, area)]?.length ?? 0) > 3000))
+      return toast.error("As observações não podem ultrapassar 3000 caracteres.");
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError("");
+    const startedScope = scope;
+    try {
+      for (const item of remaining) {
+        if (latestScope.current !== startedScope)
+          throw new Error("A fábrica ou o ciclo mensal mudou. Os pontos já guardados foram preservados.");
+        const key = slotKey(item.id, area);
+        const result = results[key];
+        const pointNotes = notes[key]?.trim() || null;
+        await createEntry.mutateAsync({
           module: "monthly_checklist",
           plannedTaskId: snapshotTaskId,
+          factoryId: Number(factoryId),
           title: item.label.slice(0, 180),
           area,
           result,
-          notes: notes[item.id] || undefined,
+          notes: pointNotes || undefined,
           payload: {
             checklistItemId: item.id,
             catalogPointId: item.catalogPointId,
             checklistItemLabel: item.label,
-            evidencePhotos: evidenceByItem[item.id] ?? [],
+            evidencePhotos: evidenceByItem[key] ?? [],
           },
           createNonconformity: false,
           severity: "medium",
         });
-      })
-    );
-    refresh();
-    toast.success("Controlo Mensal registado.");
+        setDraft(current => current.scope !== startedScope ? current : { ...current,
+          saved: { ...current.saved, [key]: { itemId: item.id, area, result, notes: pointNotes } } });
+      }
+      if (latestScope.current === startedScope) toast.success("Controlo Mensal registado.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Não foi possível guardar a área mensal.";
+      if (latestScope.current === startedScope) {
+        setSaveError(`${message} Os pontos já guardados não serão reenviados. Retome os restantes.`);
+        setNeedsRefresh(true);
+      }
+      toast.error(message);
+    } finally {
+      try {
+        await Promise.all([utils.quality.monthlyChecklistProgress.invalidate(monthlyProgressInput), utils.quality.reports.invalidate(historyInput)]);
+        if (latestScope.current === startedScope) setNeedsRefresh(false);
+      } catch {
+        if (latestScope.current === startedScope) {
+          setNeedsRefresh(true);
+          setSaveError("Não foi possível atualizar o progresso mensal. Atualize-o antes de retomar; os pontos já guardados foram preservados.");
+        }
+      }
+      savingRef.current = false;
+      setSaving(false);
+    }
   }
 
   return (
-    <>
+    <ControlFactoryContext.Provider value={{ factories, factoryId, setFactoryId: guardFactoryChange }}>
+      <ControlOperationalDateContext.Provider value={{ ...operationalDateScope, setDateKey: value => {
+        if (!savingRef.current && !createEntry.isPending) operationalDateScope.setDateKey(value);
+      } }}>
+      <fieldset disabled={locked} className="min-w-0 space-y-5" aria-busy={saving}>
       <ModuleHeader
         label="Controlo Mensal"
-        description="Avalie os pontos por Área/Zona e acompanhe o preenchimento do mês nas três fábricas."
         icon={ClipboardCheck}
         hideProgress
-      >
-        <div className="mt-5 rounded-xl border border-slate-700 bg-slate-800/70 p-4">
+      />
+      <ControlCatalogNotice catalog={catalog} />
+      <Card className="border-0 panel-shadow">
+        <CardContent className="space-y-4 p-4 sm:p-5" aria-live="polite">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div>
-              <p className="text-sm font-medium text-white">
-                Preenchimento do mês
-              </p>
-              <p className="mt-1 text-xs text-slate-300">
-                Acompanhe a conclusão do Controlo Mensal nas três fábricas.
+              <h2 className="text-base font-semibold text-slate-900">Preenchimento por fábrica</h2>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Preenchimento do mês · {dateFromOperationalDateKey(cycleDateKey).toLocaleDateString("pt-PT", { month: "long", year: "numeric", timeZone: "Europe/Lisbon" })}. Acompanhe a conclusão do Controlo Mensal nas três fábricas. Contam apenas as verificações guardadas, não os rascunhos.
               </p>
             </div>
             {canManage && (
               <div className="flex flex-wrap gap-2">
                 <Button
                   size="sm"
-                  variant="secondary"
-                  className="bg-slate-700 text-white hover:bg-slate-600"
+                  variant="outline"
                   onClick={() => setManageOpen(true)}
                 >
                   <SlidersHorizontal className="mr-2 h-4 w-4" />
@@ -7043,100 +7172,101 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
               </div>
             )}
           </div>
-          <div className="mt-4 grid gap-3 md:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-3">
             {monthlyFactories.map(factory => {
               const progress = monthlyProgress.data?.find(
                 item => item.factoryId === factory.id
               );
+              const selected = factory.id === Number(factoryId);
+              const total = progress?.total;
+              const done = selected ? completedTotal : progress?.completed;
+              const percentage = total && done !== undefined ? Math.round(Math.min(done, total) / total * 100) : 0;
               return (
-                <div
+                <article
                   key={factory.id}
-                  className="rounded-xl border border-slate-700 bg-slate-900/50 p-3"
+                  role="group" aria-label={`Preenchimento da ${factory.name}`}
+                  className="min-w-0 rounded-xl border border-slate-200 bg-white p-4"
                 >
-                  <div className="flex items-center justify-between gap-3">
-                    <p className="text-sm font-medium text-white">
+                  <div className="flex items-start justify-between gap-3">
+                    <h3 className="text-sm font-medium text-slate-900">
                       {factory.name}
-                    </p>
-                    <span className="font-mono-ui text-sm text-teal-300">
-                      {monthlyProgress.isLoading ? "…" : monthlyProgress.isError ? "—" : `${progress?.percentage ?? 0}%`}
+                    </h3>
+                    <span className="font-mono-ui text-sm font-semibold text-teal-700">
+                      {monthlyProgress.isLoading ? "…" : monthlyProgress.isError || total === undefined ? "—" : `${percentage}%`}
                     </span>
                   </div>
                   <Progress
-                    value={progress?.percentage ?? 0}
-                    className="mt-3 h-2"
+                    value={monthlyProgress.isLoading || monthlyProgress.isError ? 0 : percentage}
+                    className="mt-3 h-2 [&_[data-slot=progress-indicator]]:bg-blue-600"
                   />
-                  <p className="mt-2 text-xs text-slate-300">
-                    {monthlyProgress.isLoading ? "A carregar o ciclo mensal…" : monthlyProgress.isError ? "Não foi possível carregar o progresso mensal." : progress?.total ? `${progress.completed} de ${progress.total} verificações concluídas · ${progress.completedAreas ?? 0} de ${progress.totalAreas ?? 0} Áreas/Zonas concluídas` : "Sem pontos previstos neste ciclo mensal"}
+                  <p className="mt-2 text-xs text-slate-600">
+                    {monthlyProgress.isLoading ? "A carregar o ciclo mensal…" : monthlyProgress.isError ? "Não foi possível carregar o progresso mensal." : total === undefined || done === undefined ? "Progresso indisponível." : total ? `${Math.min(done, total)} de ${total} verificações concluídas` : "Sem pontos previstos neste ciclo mensal"}
                   </p>
-                </div>
+                </article>
               );
             })}
           </div>
-        </div>
-        <div className="mt-5 rounded-xl border border-teal-100 bg-teal-50/70 p-4">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-            <div>
-              <p className="text-sm font-semibold text-teal-950">Conclusão por Área/Zona</p>
-              <p className="mt-1 max-w-2xl text-sm text-teal-900">
-                O preenchimento da fábrica selecionada só atinge 100% quando todos os pontos mensais previstos em todas as Áreas/Zonas aplicáveis estão registados. Cada validação C, NC ou N/A conta como uma verificação efetuada.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2 text-sm">
-              <span className="rounded-full bg-emerald-100 px-3 py-1.5 font-medium text-emerald-800">Área/Zona concluída</span>
-              <span className="rounded-full bg-amber-100 px-3 py-1.5 font-medium text-amber-900">Área/Zona pendente</span>
-            </div>
-          </div>
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {selectedFactoryProgress?.areas?.map(areaProgress => (
-              <div
-                key={areaProgress.areaName}
-                className={`rounded-xl border p-3 ${areaProgress.minimumMet ? "border-emerald-200 bg-emerald-50" : "border-amber-200 bg-amber-50"}`}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <p className="font-medium text-slate-950">{areaProgress.areaName}</p>
-                  <span className={`rounded-full px-2 py-1 text-xs font-medium ${areaProgress.minimumMet ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-900"}`}>
-                    {areaProgress.minimumMet ? "Concluída" : "Pendente"}
-                  </span>
-                </div>
-                <p className="mt-2 text-xs text-slate-700">
-                  {areaProgress.completed} de {areaProgress.total} pontos registados nesta Área/Zona.
-                </p>
-              </div>
-            ))}
-            {!selectedFactoryProgress?.areas?.length && (
-              <p className="rounded-xl border border-dashed border-teal-200 bg-white p-3 text-sm text-teal-900">
-                Não existem Áreas/Zonas com pontos ativos para esta fábrica.
-              </p>
-            )}
-          </div>
-        </div>
-      </ModuleHeader>
-      <ControlCatalogNotice catalog={catalog} />
+        </CardContent>
+      </Card>
       {referenceDate || selectedCycle ? <Card className="border-teal-100 bg-teal-50/60"><CardContent className="p-4 text-sm text-teal-900"><p className="font-semibold">Ciclo mensal publicado</p><p className="mt-1">Plano original de {new Date(referenceDate ?? selectedCycle!.dueAt).toLocaleDateString("pt-PT")}. As verificações mantêm a associação a este plano, mesmo quando retoma o preenchimento noutro dia do mesmo mês.</p></CardContent></Card> : null}
       <ControlScheduleSummary module="monthly_checklist" operationalDate={dateFromOperationalDateKey(dateKey)} isPreviousPending={Boolean(selectedCycle)} isFuturePlanned={false} pendingTasks={pendingCycles} isLoading={pendingTasksLoading} />
       {!registrationAllowed && <div role={authorizationLoading ? "status" : "alert"} className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"><p>{authorizationLoading ? "A confirmar a autorização do ciclo mensal…" : authorizationReason ?? "Não existe um ciclo mensal autorizado para preenchimento."}</p>{selectedCycle && <Link href={`/controlos/monthly_checklist?factoryId=${selectedCycle.factoryId}&plannedTaskId=${selectedCycle.id}&plannedDate=${currentTaskDate(selectedCycle.dueAt)}`}><Button type="button" variant="outline" className="mt-3">Retomar ciclo mensal publicado</Button></Link>}</div>}
-      <fieldset disabled={!registrationAllowed || authorizationLoading} className="min-w-0">
       <form onSubmit={submit} className="space-y-5">
         <Card className="border-0 panel-shadow">
-          <CardContent className="flex flex-col gap-4 p-5 md:flex-row md:items-center md:justify-between">
-            <div className="w-full max-w-md space-y-2">
-              <Label>Área/Zona</Label>
-              <Select value={area} onValueChange={setArea}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Selecione a Área/Zona" />
-                </SelectTrigger>
-                <SelectContent>
-                  {areas.map(item => (
-                    <SelectItem key={item} value={item}>
-                      {item}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
+          <CardContent className="grid gap-4 p-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_220px] md:items-end">
+            <div className="space-y-2">
+              <Label htmlFor="monthly-factory">Fábrica</Label>
+              <Select value={factoryId} onValueChange={guardFactoryChange} disabled={locked}>
+                <SelectTrigger id="monthly-factory" aria-label="Fábrica do Controlo Mensal"><SelectValue placeholder="Selecione a fábrica" /></SelectTrigger>
+                <SelectContent>{monthlyFactories.map(factory => (
+                  <SelectItem key={factory.id} value={String(factory.id)}>{factory.name}</SelectItem>
+                ))}</SelectContent>
               </Select>
             </div>
-            <div className="w-full max-w-xs">
+            <div className="space-y-2">
+              <Label htmlFor="monthly-area">Área / zona</Label>
+              <Select value={area} onValueChange={guardAreaChange} disabled={locked || !areas.length}>
+                <SelectTrigger id="monthly-area" aria-label="Área / zona"
+                  data-area-state={selectedAreaProgress ? (selectedAreaProgress.done ? "completed" : "pending") : undefined}
+                  className={`h-auto min-h-14 w-full whitespace-normal data-[size=default]:h-auto ${selectedAreaProgress ? selectedAreaProgress.done
+                    ? "border-emerald-300 bg-emerald-50 text-emerald-950 focus-visible:ring-emerald-500/30"
+                    : "border-amber-300 bg-amber-50 text-amber-950 focus-visible:ring-amber-500/30" : ""}`}>
+                  <SelectValue placeholder="Selecione a área" className="min-w-0 flex-1 whitespace-normal text-left !line-clamp-none" />
+                </SelectTrigger>
+                <SelectContent className="max-w-[calc(100vw-2rem)]">
+                  {orderedAreas.map(item => {
+                    const status = areaProgressByName.get(item)!;
+                    const nc = ncCountByArea.get(item) ?? 0;
+                    const statusLabel = status.done ? "Concluída" : "Pendente";
+                    return <SelectItem key={item} value={item}
+                      textValue={`${item} — ${statusLabel} · ${status.completed}/${status.total} guardados${nc ? ` · ${nc} NC` : ""}`}
+                      data-area-state={status.done ? "completed" : "pending"}
+                      className={`my-1 py-2.5 ${status.done
+                        ? "bg-emerald-50 text-emerald-950 focus:bg-emerald-100 focus:text-emerald-950"
+                        : "bg-amber-50 text-amber-950 focus:bg-amber-100 focus:text-amber-950"}`}>
+                      <span className="flex min-w-0 flex-col items-start gap-1 whitespace-normal text-left">
+                        <span className="break-words font-medium leading-snug">{item}</span>
+                        <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                          <span className={`inline-flex items-center gap-1 font-semibold ${status.done ? "text-emerald-800" : "text-amber-800"}`}>
+                            {status.done ? <CheckCircle2 className="size-3.5 text-emerald-700" aria-hidden="true" /> : <CalendarClock className="size-3.5 text-amber-700" aria-hidden="true" />}
+                            {statusLabel}
+                          </span>
+                          <span>{status.completed}/{status.total} guardados</span>
+                          {nc > 0 && <span className="rounded-full bg-red-100 px-2 py-0.5 font-semibold text-red-800">{nc} NC</span>}
+                        </span>
+                      </span>
+                    </SelectItem>;
+                  })}
+                </SelectContent>
+              </Select>
+              <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs" aria-label="Legenda do estado das áreas">
+                <span className="inline-flex items-center gap-1.5 text-emerald-800"><span className="size-2.5 rounded-full bg-emerald-600" aria-hidden="true" />Verde: área concluída</span>
+                <span className="inline-flex items-center gap-1.5 text-amber-800"><span className="size-2.5 rounded-full bg-amber-500" aria-hidden="true" />Âmbar: área pendente</span>
+              </div>
+            </div>
+            <div>
               <div className="mb-2 flex justify-between text-sm">
-                <span>Taxa conformidade</span>
+                <span>Conformidade</span>
                 <span className="font-mono-ui font-semibold">
                   {conformity}%
                 </span>
@@ -7148,11 +7278,42 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
             </div>
           </CardContent>
         </Card>
+        {selectedFactoryProgress && <Card className="border-0 panel-shadow">
+          <CardContent className="space-y-3 p-5" aria-live="polite">
+            <h2 className="text-sm font-semibold">Conclusão por Área/Zona</h2>
+            <div className="flex flex-wrap justify-between gap-2 text-sm font-medium">
+              <span>Cobertura total da fábrica: {completedTotal} de {expected} pontos guardados ({coverage}%)</span>
+              <span>Cobertura da área: {selectedAreaProgress?.completed ?? 0} de {selectedAreaProgress?.total ?? 0} pontos guardados</span>
+            </div>
+            <Progress value={coverage} />
+            {selectedAreaProgress && <div className={`rounded-xl border p-3 text-sm ${selectedAreaProgress.done
+              ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
+              <span className="font-semibold">{selectedAreaProgress.done ? "Área/Zona concluída" : "Área/Zona pendente"}</span>
+              <span>{" · "}{selectedAreaProgress.completed} de {selectedAreaProgress.total} pontos guardados</span>
+            </div>}
+            <p className="text-xs text-muted-foreground">Uma área só fica concluída quando todos os seus pontos mensais estão guardados com C, NC ou N/A. Uma área concluída pode ter NC, assinalados a vermelho.</p>
+            <p className="text-xs text-muted-foreground">Guardar esta área não conclui toda a fábrica. A cobertura inclui C, NC e N/A; a conformidade exclui N/A.</p>
+            <p className="text-xs text-muted-foreground">Os pontos guardados são apenas de consulta. Para os editar, utilize o histórico de resultados existente.</p>
+          </CardContent>
+        </Card>}
+        {saveError && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900">{saveError}</p>}
+        {history.isLoading || monthlyProgress.isLoading ? <p role="status" className="text-sm text-muted-foreground">A carregar progresso do Controlo Mensal…</p>
+          : history.isError || monthlyProgress.isError || needsRefresh ? <div role="alert" className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+            <p>Não foi possível confirmar o progresso mensal. Atualize-o antes de guardar novos pontos.</p>
+            <Button type="button" variant="outline" onClick={async () => {
+              try {
+                const refreshed = await Promise.all([history.refetch({ throwOnError: true }), monthlyProgress.refetch({ throwOnError: true })]);
+                if (refreshed.every(query => !query.error)) setNeedsRefresh(false);
+              } catch { toast.error("Não foi possível atualizar o progresso mensal."); }
+            }}>Atualizar progresso</Button>
+          </div> : !grouped.length && <p className="rounded-xl border border-dashed bg-slate-50 p-4 text-sm text-muted-foreground">Não existem pontos mensais aplicáveis nesta área.</p>}
         {grouped.map((item, index) => {
-          const result = results[item.id] ?? "";
+          const key = slotKey(item.id, area);
+          const registered = saved.get(key);
+          const result = results[key] ?? "";
           const currentItem = items.data?.find(current => current.id === item.id);
           return (
-            <Card key={item.id} className="border-0 panel-shadow">
+            <Card key={key} className="border-0 panel-shadow" role="group" aria-label={item.label}>
               <CardContent className="space-y-4 p-5">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex gap-3">
@@ -7184,31 +7345,28 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
                     </div>
                   )}
                 </div>
+                {registered ? <div className="space-y-2 rounded-xl bg-slate-50 p-3">
+                  <div className="flex items-center gap-2"><ResultBadge value={registered.result} /><span className="text-sm font-medium text-slate-700">Ponto guardado</span></div>
+                  <p className="whitespace-pre-wrap text-sm text-slate-600">Observações: {registered.notes || "Sem observações."}</p>
+                </div> : <fieldset disabled={locked || !registrationAllowed || authorizationLoading || !catalog.ready || history.isLoading || history.isError || monthlyProgress.isLoading || monthlyProgress.isError || needsRefresh} className="space-y-4">
                 <ResultPicker
                   value={result}
-                  onChange={value =>
-                    setResults(current => ({ ...current, [item.id]: value }))
-                  }
+                  onChange={value => updateDraft(key, { result: value })}
                 />
-                <Notes
-                  value={notes[item.id] ?? ""}
-                  onChange={value =>
-                    setNotes(current => ({ ...current, [item.id]: value }))
-                  }
-                  required={result === "NC"}
-                />
+                <div className="space-y-2">
+                  <Label htmlFor={`monthly-notes-${item.id}`}>Observações {result === "NC" ? "(obrigatórias)" : ""}</Label>
+                  <Textarea id={`monthly-notes-${item.id}`} value={notes[key] ?? ""} maxLength={3000}
+                    onChange={event => updateDraft(key, { notes: event.target.value })}
+                    required={result === "NC"} placeholder="Registe observações, evidências ou contexto relevante." />
+                </div>
                 {result === "NC" && (
                   <NcEvidenceUploader
                     module="monthly_checklist"
-                    photos={evidenceByItem[item.id] ?? []}
-                    onChange={photos =>
-                      setEvidenceByItem(current => ({
-                        ...current,
-                        [item.id]: photos,
-                      }))
-                    }
+                    photos={evidenceByItem[key] ?? []}
+                    onChange={photos => updateDraft(key, { evidence: photos })}
                   />
                 )}
+                </fieldset>}
               </CardContent>
             </Card>
           );
@@ -7218,14 +7376,14 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
             className="w-full"
             size="lg"
             disabled={
-              !catalog.ready || createEntry.isPending || grouped.some(item => !results[item.id])
+              locked || !registrationAllowed || authorizationLoading || !catalog.ready || history.isLoading || history.isError || monthlyProgress.isLoading || monthlyProgress.isError || needsRefresh || !remaining.length ||
+              remaining.some(item => { const key = slotKey(item.id, area); return !results[key] || (notes[key]?.length ?? 0) > 3000 || (results[key] === "NC" && !notes[key]?.trim()); })
             }
           >
-            Concluir Controlo Mensal
+            {saving ? "A guardar área…" : !remaining.length ? "Área já guardada" : "Guardar área"}
           </Button>
         )}
       </form>
-      </fieldset>
       <Dialog open={manageOpen} onOpenChange={setManageOpen}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl">
           <DialogHeader>
@@ -7471,7 +7629,9 @@ export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, 
           </div>
         </DialogContent>
       </Dialog>
-    </>
+      </fieldset>
+      </ControlOperationalDateContext.Provider>
+    </ControlFactoryContext.Provider>
   );
 }
 

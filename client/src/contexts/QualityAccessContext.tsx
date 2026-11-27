@@ -14,12 +14,14 @@ type QualityAccessValue = {
   activeProfile: QualityOperatorProfile | null;
   canManage: boolean;
   canOperate: boolean;
+  canRegister?: boolean;
 };
 
 const QualityAccessContext = createContext<QualityAccessValue>({ activeProfile: null, canManage: false, canOperate: false });
 
 export function QualityAccessProvider({ value, children }: { value: QualityAccessValue; children: React.ReactNode }) {
-  return <QualityAccessContext.Provider value={value}>{children}</QualityAccessContext.Provider>;
+  const canRegister = value.canRegister ?? Boolean(value.activeProfile && value.activeProfile.role !== "viewer" && value.canOperate);
+  return <QualityAccessContext.Provider value={{ ...value, canRegister }}>{children}</QualityAccessContext.Provider>;
 }
 
 export function useQualityAccess() {

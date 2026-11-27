@@ -2991,12 +2991,15 @@ describe("procedimentos de qualidade por fábrica", () => {
     } finally { entries.pop(); fragile.pop(); }
   });
 
-  it("calcula as pendências de quebráveis a partir da última inspeção de cada ponto", async () => {
+  it("calcula as pendências por período sem antecipar a rotina mensal a meio do mês", async () => {
     const caller = qualityRouter.createCaller(createContext());
     const factoryOne = await caller.fragilePending({ factoryId: 1 });
     const factoryTwoMonthly = await caller.fragilePending({ factoryId: 2, periodicity: "M" });
     expect(factoryOne.map((item) => item.id)).toEqual([2]);
-    expect(factoryTwoMonthly.map((item) => item.id)).toEqual([3]);
+    expect(factoryTwoMonthly).toEqual([]);
+    const monthEnd = await caller.fragilePending({ factoryId: 2, periodicity: "M", referenceDate: new Date("2026-08-31T12:00:00Z") });
+    expect(monthEnd.map(item => item.id)).toEqual([3]);
+    expect(lisbonDateInputValue(monthEnd[0]!.dueAt)).toBe("2026-08-31");
     expect(factoryOne[0]?.lastInspectionAt).toBeNull();
   });
 
@@ -3698,15 +3701,18 @@ describe("procedimentos de qualidade por fábrica", () => {
     }
   });
 
-  it("inclui verificações semanais e mensais quando o Plano do Dia é uma sexta-feira", async () => {
+  it("vence a semanal à sexta-feira e a mensal apenas no último dia útil do mês", async () => {
     const caller = qualityRouter.createCaller(createContext());
     const friday = new Date(2026, 7, 14, 12, 0, 0);
 
     const pending = await caller.fragilePending({ referenceDate: friday });
 
-    expect(pending.map((item) => item.periodicity)).toEqual(expect.arrayContaining(["S", "M"]));
+    expect(pending.map((item) => item.periodicity)).toContain("S");
+    expect(pending.some(item => item.periodicity === "M")).toBe(false);
     expect(lisbonDateInputValue(pending.filter((item) => item.periodicity === "S")[0]!.dueAt)).toBe("2026-08-14");
-    expect(lisbonDateInputValue(pending.filter((item) => item.periodicity === "M")[0]!.dueAt)).toBe("2026-08-14");
+    const monthlyPending = await caller.fragilePending({ referenceDate: new Date("2026-08-31T12:00:00Z"), periodicity: "M" });
+    expect(monthlyPending.map(item => item.id)).toEqual([3]);
+    expect(lisbonDateInputValue(monthlyPending[0]!.dueAt)).toBe("2026-08-31");
   });
 
   it("atualiza o ponto de quebráveis e guarda a imagem de referência associada", async () => {
