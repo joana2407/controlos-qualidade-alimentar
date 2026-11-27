@@ -3,6 +3,9 @@ import React from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { defaultControlCatalog } from "./control-catalog.service";
+
+const dispatchCatalog = defaultControlCatalog("dispatch_control");
 
 if (!HTMLElement.prototype.hasPointerCapture)
   HTMLElement.prototype.hasPointerCapture = () => false;
@@ -31,6 +34,9 @@ vi.mock("@/lib/trpc", () => ({
         listDispatchOrders: { invalidate: vi.fn() },
       },
     }),
+    controlConfiguration: {
+      catalog: { useQuery: () => ({ data: dispatchCatalog, isLoading: false, isError: false, refetch: vi.fn() }) },
+    },
     quality: {
       metadata: {
         useQuery: () => ({ data: { factories: [], areas: [] } }),

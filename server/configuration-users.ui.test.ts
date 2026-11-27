@@ -7,11 +7,14 @@ const router = fs.readFileSync(path.resolve(process.cwd(), "server/routers/quali
 const panels = fs.readFileSync(path.resolve(process.cwd(), "shared/quality-panel-access.ts"), "utf8");
 
 describe("Configuração de utilizadores e autorizações", () => {
-  it("remove os cartões de criação geral e mantém a configuração centrada nos utilizadores", () => {
+  it("remove os antigos cartões de criação geral e mantém a gestão de utilizadores junto à configuração dos controlos", () => {
     expect(page).not.toContain("Nova área");
     expect(page).not.toContain("Novo plano");
     expect(page).not.toContain("Novo item de checklist");
-    expect(page).toContain("Configuração operacional organizada");
+    expect(page).toContain("Configure os controlos, as áreas e os pontos de verificação e gira os acessos da equipa.");
+    expect(page).toContain("<ControlConfigurationPanel />");
+    expect(page).toContain("if (!canManage)");
+    expect(page).toContain("Área reservada à Responsável de Qualidade");
     expect(page).toContain("Utilizadores e autorizações");
   });
 

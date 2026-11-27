@@ -1,3 +1,5 @@
+import { getLisbonCalendarParts, lisbonCalendarDateToUtc, lisbonDateInputValue, lisbonDayBoundsUtc } from "../shared/lisbon-time";
+
 export const SENSORY_WEIGHTS = {
   Aspeto: 0.1,
   "Fim de boca": 0.15,
@@ -108,17 +110,24 @@ function startOfDay(date: Date) {
   return result;
 }
 
-function startOfWeek(date: Date) {
-  const result = startOfDay(date);
-  const offset = (result.getDay() + 6) % 7;
-  result.setDate(result.getDate() - offset);
-  return result;
-}
-
 function fridayOnOrAfter(date: Date) {
   const result = startOfDay(date);
   result.setDate(result.getDate() + ((5 - result.getDay() + 7) % 7));
   return result;
+}
+
+/** Calendário auxiliar: getters locais representam o dia operacional de Lisboa. */
+function fragileCalendarDate(date: Date) {
+  const { year, month, day } = getLisbonCalendarParts(date);
+  return new Date(year, month - 1, day, 12);
+}
+
+/** Sexta-feira por defeito; em feriado, recua para o último dia útil da semana. */
+function fragileWeekBusinessDeadline(friday: Date) {
+  const result = startOfDay(friday);
+  while (!isBusinessDay(result)) result.setDate(result.getDate() - 1);
+  const key = `${result.getFullYear()}-${String(result.getMonth() + 1).padStart(2, "0")}-${String(result.getDate()).padStart(2, "0")}`;
+  return lisbonDayBoundsUtc(lisbonCalendarDateToUtc(key)).start;
 }
 
 /** Soma meses de calendário sem deixar, por exemplo, 31/01 transbordar para março. */
@@ -134,32 +143,41 @@ function addCalendarMonthsClamped(date: Date, months: number) {
   );
 }
 
-/** Devolve a data de vencimento do ciclo de um ponto de Quebráveis. */
+/**
+ * Vencimento do ciclo cumprido (não da data de lançamento/realização tardia).
+ * S/Q conservam uma/duas semanas; M conserva um mês de calendário. O ciclo é
+ * ancorado à sexta-feira nominal, mesmo quando o feriado antecipa a verificação.
+ */
 export function fragileInspectionDueDate(periodicity: FragilePeriodicity, lastInspectionAt: Date | null | undefined, referenceDate = new Date()) {
-  const reference = startOfDay(referenceDate);
-  if (periodicity === "D") return reference;
-  if (!lastInspectionAt) return fridayOnOrAfter(reference);
-  if (periodicity === "S") return fridayOnOrAfter(new Date(startOfDay(lastInspectionAt).setDate(startOfDay(lastInspectionAt).getDate() + 7)));
-  if (periodicity === "Q") return fridayOnOrAfter(new Date(startOfDay(lastInspectionAt).setDate(startOfDay(lastInspectionAt).getDate() + 14)));
-  return fridayOnOrAfter(addCalendarMonthsClamped(lastInspectionAt, 1));
+  const reference = fragileCalendarDate(referenceDate);
+  if (periodicity === "D") return lisbonDayBoundsUtc(referenceDate).start;
+  if (!lastInspectionAt) return fragileWeekBusinessDeadline(fridayOnOrAfter(reference));
+  const fulfilledFriday = fridayOnOrAfter(fragileCalendarDate(lastInspectionAt));
+  if (periodicity === "S" || periodicity === "Q") {
+    fulfilledFriday.setDate(fulfilledFriday.getDate() + (periodicity === "S" ? 7 : 14));
+    return fragileWeekBusinessDeadline(fulfilledFriday);
+  }
+  return fragileWeekBusinessDeadline(fridayOnOrAfter(addCalendarMonthsClamped(fulfilledFriday, 1)));
 }
 
 /**
  * Os pontos diários vencem em cada dia útil. Pontos semanais, quinzenais e mensais
- * são apresentados para verificação à sexta-feira do respetivo ciclo.
+ * vencem à sexta-feira do ciclo ou no último dia útil anterior, em caso de feriado.
  */
 export function isFragileInspectionPending(periodicity: FragilePeriodicity, lastInspectionAt: Date | null | undefined, referenceDate = new Date()) {
-  const reference = startOfDay(referenceDate);
-  if (periodicity === "D") return isBusinessDay(reference) && (!lastInspectionAt || startOfDay(lastInspectionAt) < reference);
-  // fragileInspectionDueDate já normaliza os ciclos semanais, quinzenais e
-  // mensais para a sexta-feira aplicável. Não avançar novamente para a
-  // segunda-feira, caso contrário uma pendência de sexta só aparece depois
-  // do fim de semana.
-  const dueOperationalDay = fragileInspectionDueDate(periodicity, lastInspectionAt, reference);
-  return isBusinessDay(reference) && reference.getTime() >= dueOperationalDay.getTime();
+  const referenceKey = lisbonDateInputValue(referenceDate);
+  if (!isBusinessDay(fragileCalendarDate(referenceDate))) return false;
+  if (periodicity === "D") return !lastInspectionAt || lisbonDateInputValue(lastInspectionAt) < referenceKey;
+  const dueOperationalDay = fragileInspectionDueDate(periodicity, lastInspectionAt, referenceDate);
+  return referenceKey >= lisbonDateInputValue(dueOperationalDay);
 }
 
 export function fragileInspectionDelayDays(periodicity: FragilePeriodicity, lastInspectionAt: Date | null | undefined, referenceDate = new Date()) {
   const due = fragileInspectionDueDate(periodicity, lastInspectionAt, referenceDate);
-  return Math.max(0, Math.floor((startOfDay(referenceDate).getTime() - due.getTime()) / (24 * 60 * 60 * 1000)));
+  // Dias de calendário, não intervalos de 24h: uma mudança DST não perde um dia.
+  const calendarDayNumber = (date: Date) => {
+    const { year, month, day } = getLisbonCalendarParts(date);
+    return Date.UTC(year, month - 1, day) / (24 * 60 * 60 * 1000);
+  };
+  return Math.max(0, calendarDayNumber(referenceDate) - calendarDayNumber(due));
 }

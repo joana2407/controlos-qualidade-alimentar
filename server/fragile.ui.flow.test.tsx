@@ -15,6 +15,15 @@ const uploadMutate = vi.fn();
 const uploadDamageMutate = vi.fn();
 const invalidate = vi.fn();
 let fragilePendingInput: unknown;
+let canManage = true;
+
+vi.mock("@/contexts/QualityAccessContext", () => ({
+  useQualityAccess: () => ({
+    activeProfile: { id: 1, name: canManage ? "Responsável de Qualidade" : "Técnico de Qualidade", title: canManage ? "RQ" : "Tec. Qualidade", role: canManage ? "manager" : "technician" },
+    canManage,
+    canOperate: true,
+  }),
+}));
 
 vi.mock("@/lib/trpc", () => ({
   trpc: {
@@ -46,6 +55,7 @@ import { FragileOperationsPanel } from "../client/src/components/quality/Fragile
 describe("fluxo de interface de pontos de controlo de quebráveis", () => {
   beforeEach(() => {
     cleanup();
+    canManage = true;
     addMutate.mockClear(); updateMutate.mockClear(); deleteMutate.mockClear(); renameAreaMutate.mockClear(); mergeAreasMutate.mockClear(); createAreaMutate.mockClear(); deleteAreaMutate.mockClear(); uploadMutate.mockClear(); uploadDamageMutate.mockClear(); invalidate.mockClear(); fragilePendingInput = undefined;
     Object.defineProperty(HTMLElement.prototype, "hasPointerCapture", { configurable: true, value: () => false });
     Object.defineProperty(HTMLElement.prototype, "setPointerCapture", { configurable: true, value: () => undefined });
@@ -124,6 +134,32 @@ describe("fluxo de interface de pontos de controlo de quebráveis", () => {
     expect(screen.getByRole("dialog").textContent).toContain("Verificação de Proteção acrílica.");
   });
 
+  it("permite ao técnico inspecionar sem acesso ao gestor nem mutações de configuração", async () => {
+    canManage = false;
+    const user = userEvent.setup();
+    const createEntry = { mutate: vi.fn(), isPending: false };
+    render(<FragileOperationsPanel createEntry={createEntry} factoryId="1" />);
+
+    expect(screen.queryByRole("button", { name: /gerir pontos/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /adicionar ponto/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /editar proteção acrílica/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /eliminar proteção acrílica/i })).toBeNull();
+    expect(screen.getByRole("img", { name: "Imagem de referência do ponto Proteção acrílica" }).getAttribute("src")).toBe("/manus-storage/protecao-acrilica.png");
+
+    await user.click(screen.getByRole("button", { name: /inspecionar/i }));
+    expect(screen.getByRole("heading", { name: "Registar inspeção" })).toBeTruthy();
+    expect(screen.getByText("Sem alterações na verificação anterior.")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Gerir pontos de controlo" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Registar inspeção" }));
+
+    expect(createEntry.mutate).toHaveBeenCalledTimes(1);
+    expect(createEntry.mutate).toHaveBeenCalledWith(expect.objectContaining({ module: "fragile_items", result: "C", payload: expect.objectContaining({ fragileItemId: 9, state: "Íntegro", evidencePhotos: [] }) }));
+    for (const mutation of [addMutate, updateMutate, deleteMutate, renameAreaMutate, mergeAreasMutate, createAreaMutate, deleteAreaMutate, uploadMutate]) {
+      expect(mutation).not.toHaveBeenCalled();
+    }
+    expect(screen.queryByRole("button", { name: /gerir pontos/i })).toBeNull();
+  });
+
   it("pesquisa os pontos pendentes por nome ou área sem alterar o filtro de periodicidade", async () => {
     const user = userEvent.setup();
     render(<FragileOperationsPanel createEntry={{ mutate: vi.fn(), isPending: false }} factoryId="1" />);
@@ -146,7 +182,8 @@ describe("fluxo de interface de pontos de controlo de quebráveis", () => {
     expect(screen.getByText("1 pendentes")).toBeTruthy();
   });
 
-  it("permite adicionar fotografia de evidência quando o item está danificado", async () => {
+  it("permite ao técnico adicionar fotografia de evidência quando o item está danificado", async () => {
+    canManage = false;
     const user = userEvent.setup();
     const createEntry = { mutate: vi.fn(), isPending: false };
     render(<FragileOperationsPanel createEntry={createEntry} factoryId="1" />);
@@ -182,7 +219,7 @@ describe("fluxo de interface de pontos de controlo de quebráveis", () => {
     expect(within(restoredManager).getAllByRole("combobox")[1].textContent).toContain("Embalamento");
   });
 
-  it("permite editar e eliminar um ponto no gestor por qualquer operador", async () => {
+  it("permite ao Responsável de Qualidade editar e eliminar um ponto no gestor", async () => {
     const user = userEvent.setup();
     render(<FragileOperationsPanel createEntry={{ mutate: vi.fn(), isPending: false }} factoryId="1" />);
     await user.click(screen.getByRole("button", { name: /gerir pontos/i }));

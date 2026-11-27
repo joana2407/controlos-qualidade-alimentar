@@ -365,6 +365,20 @@
       "when": 1795715798338,
       "tag": "0052_mean_zaladane",
       "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "5",
+      "when": 1795776434970,
+      "tag": "0053_eager_karma",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "5",
+      "when": 1795776632375,
+      "tag": "0054_majestic_white_tiger",
+      "breakpoints": true
     }
   ]
 }

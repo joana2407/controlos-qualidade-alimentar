@@ -2,15 +2,21 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { defaultControlCatalog } from "./control-catalog.service";
 
 const { inspectionData, employeeData } = vi.hoisted(() => ({
   inspectionData: [] as any[],
   employeeData: [{ id: 1, name: "Colaborador de teste" }] as Array<{ id: number; name: string }>,
 }));
 
+let bphfCatalog = defaultControlCatalog("bphf", [1]);
+
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     useUtils: () => ({ quality: { listBphfInspectionEmployees: { invalidate: vi.fn() }, listBphfCollaboratorInspections: { invalidate: vi.fn() } } }),
+    controlConfiguration: {
+      catalog: { useQuery: () => ({ data: bphfCatalog, isLoading: false, isError: false, refetch: vi.fn() }) },
+    },
     quality: {
       listBphfInspectionEmployees: { useQuery: () => ({ data: employeeData }) },
       listBphfCollaboratorInspections: { useQuery: () => ({ isLoading: false, data: inspectionData }) },
@@ -51,6 +57,17 @@ vi.mock("@/components/ui/command", () => ({
 
 import { Bphf, ControlFactoryContext } from "../client/src/pages/ModuleControl";
 
+function renderBphf(areaNames: string[]) {
+  bphfCatalog = defaultControlCatalog("bphf", [1]);
+  bphfCatalog.areas = areaNames.map((name, index) => ({
+    id: String(index + 1), name, factoryIds: [1], active: true,
+  }));
+  bphfCatalog.points = bphfCatalog.points.map(point => ({
+    ...point, areaIds: bphfCatalog.areas.map(area => area.id),
+  }));
+  return render(<ControlFactoryContext.Provider value={{ factories: [{ id: 1, name: "Fábrica 1 (Fatiado)" }], factoryId: "1", setFactoryId: vi.fn() }}><Bphf createEntry={{ isPending: false, mutate: vi.fn(), mutateAsync: vi.fn() }} /></ControlFactoryContext.Provider>);
+}
+
 afterEach(() => {
   inspectionData.splice(0, inspectionData.length);
   employeeData.splice(0, employeeData.length, { id: 1, name: "Colaborador de teste" });
@@ -59,7 +76,7 @@ afterEach(() => {
 
 describe("ajuda contextual de BPHF", () => {
   it("mostra um ícone e explicação contextual própria para cada critério", () => {
-    render(<ControlFactoryContext.Provider value={{ factories: [{ id: 1, name: "Fábrica 1 (Fatiado)" }], factoryId: "1", setFactoryId: vi.fn() }}><Bphf createEntry={{ isPending: false, mutate: vi.fn(), mutateAsync: vi.fn() }} areas={["Produção"]} /></ControlFactoryContext.Provider>);
+    renderBphf(["Produção"]);
     expect(screen.getAllByRole("button", { name: /Explicação do critério BPHF:/ })).toHaveLength(4);
     expect(screen.getByRole("button", { name: "Explicação do critério BPHF: Estado de limpeza e conservação do fardamento" })).toBeTruthy();
     expect(screen.getByText(/fardamento está limpo, íntegro e adequado à função/)).toBeTruthy();
@@ -75,7 +92,7 @@ describe("ajuda contextual de BPHF", () => {
       { id: 1, collaboratorName: "Colaborador de teste", collaboratorId: 1, criterion, area: "Produção", result: "C", completedAt },
       { id: 2, collaboratorName: "Colaborador de teste", collaboratorId: 1, criterion, area: "Embalagem", result: "C", completedAt },
     );
-    render(<ControlFactoryContext.Provider value={{ factories: [{ id: 1, name: "Fábrica 1 (Fatiado)" }], factoryId: "1", setFactoryId: vi.fn() }}><Bphf createEntry={{ isPending: false, mutate: vi.fn(), mutateAsync: vi.fn() }} areas={["Produção", "Embalagem", "Limpeza"]} /></ControlFactoryContext.Provider>);
+    renderBphf(["Produção", "Embalagem", "Limpeza"]);
 
     expect(screen.getAllByText("Em preenchimento")).toHaveLength(4);
     expect(screen.getAllByText("✓ Produção")).toHaveLength(1);
@@ -91,7 +108,7 @@ describe("ajuda contextual de BPHF", () => {
       { id: 1, collaboratorName: "Colaborador de teste", collaboratorId: 1, criterion, area: "Produção", result: "C", completedAt },
       { id: 2, collaboratorName: "Colaborador de teste", collaboratorId: 1, criterion, area: "Embalagem", result: "C", completedAt },
     );
-    render(<ControlFactoryContext.Provider value={{ factories: [{ id: 1, name: "Fábrica 1 (Fatiado)" }], factoryId: "1", setFactoryId: vi.fn() }}><Bphf createEntry={{ isPending: false, mutate: vi.fn(), mutateAsync: vi.fn() }} areas={["Produção", "Embalagem"]} /></ControlFactoryContext.Provider>);
+    renderBphf(["Produção", "Embalagem"]);
 
     expect(screen.getAllByText("Mínimo concluído")).toHaveLength(1);
     expect(screen.getAllByText(/Pode adicionar mais verificações/).length).toBeGreaterThan(0);
@@ -105,7 +122,7 @@ describe("ajuda contextual de BPHF", () => {
       { id: 3, name: "Sofia Moreira Rafael" },
       { id: 4, name: "Maria Silva" },
     );
-    render(<ControlFactoryContext.Provider value={{ factories: [{ id: 1, name: "Fábrica 1 (Fatiado)" }], factoryId: "1", setFactoryId: vi.fn() }}><Bphf createEntry={{ isPending: false, mutate: vi.fn(), mutateAsync: vi.fn() }} areas={["Produção"]} /></ControlFactoryContext.Provider>);
+    renderBphf(["Produção"]);
 
     const searchInput = screen.getAllByRole("combobox", { name: /Selecione o colaborador para/i })[0]!;
     const criterionCard = searchInput.closest(".panel-shadow") as HTMLElement | null;

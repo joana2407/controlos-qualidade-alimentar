@@ -6,6 +6,7 @@ import { storageGetSignedUrl, storagePut } from "../storage";
 import { invokeLLM } from "../_core/llm";
 import { notifyOwner } from "../_core/notification";
 import { buildPlannedCoverage, coalesceMonthlyCycleTasks, completedCoverageSlots, entryMatchesPlannedTask, isCoveredByCombinedSameScopePlans, isHistoricalPlanTaskSatisfied, qualityRouter, reconcileFactoryCompletion, reconcilePendingQualityTasks, verificationHistoryKey } from "./quality";
+import { lisbonDateInputValue } from "../../shared/lisbon-time";
 import { weeklyChecklistItemsForFactory } from "../../shared/weekly-checklist";
 
 vi.mock("../db", () => ({ getDb: vi.fn() }));
@@ -999,7 +1000,7 @@ describe("procedimentos de qualidade por fábrica", () => {
   it("não mantém Temperaturas como pendência retroativa quando a data operacional já está completa", async () => {
     const previousDate = new Date(2026, 7, 13, 10, 0, 0);
     tasks.push({ id: 510, factoryId: 1, status: "pending", dueAt: previousDate, completedAt: null, module: "temperature_controls", area: "Plano do Dia", title: "Plano do Dia — Temperaturas F1", responsible: "Sabrina Esteves", assigneeProfileIds: [1] });
-    entries.push({ id: 510, factoryId: 1, module: "temperature_controls", area: "Área da Qualidade", result: "C", completedAt: now, payload: { plannedTaskId: 510, plannedDate: previousDate.toISOString(), equipment: [{ id: "f1-freezer-1" }, { id: "f1-freezer-2" }] } } as any);
+    entries.push({ id: 510, factoryId: 1, module: "temperature_controls", area: "Área da Qualidade", result: "C", completedAt: now, payload: { plannedTaskId: 510, plannedDate: previousDate.toISOString(), equipment: [{ id: "f1-freezer-1", temperature: -20 }, { id: "f1-freezer-2", temperature: -21 }] } } as any);
     try {
       const caller = qualityRouter.createCaller(createContext({ id: 1, name: "Sabrina Esteves", title: "Tec. Qualidade", role: "technician" }));
 
@@ -1021,7 +1022,7 @@ describe("procedimentos de qualidade por fábrica", () => {
     const previousDate = new Date(2026, 7, 12, 10, 0, 0);
     const plannedTaskId = 530;
     tasks.push({ id: plannedTaskId, factoryId: 1, status: "pending", dueAt: previousDate, completedAt: null, module: "temperature_controls", area: "Plano do Dia", title: "Plano do Dia — Temperaturas F1 legado", responsible: "Sabrina Esteves", assigneeProfileIds: [1], temperatureEquipmentIds: ["f1-freezer-1", "f1-freezer-2"] });
-    entries.push({ id: plannedTaskId, factoryId: 1, module: "temperature_controls", area: "Área da Qualidade", result: "C", completedAt: now, payload: { plannedTaskId, equipment: [{ id: "f1-freezer-1" }, { id: "f1-freezer-2" }] } } as any);
+    entries.push({ id: plannedTaskId, factoryId: 1, module: "temperature_controls", area: "Área da Qualidade", result: "C", completedAt: now, payload: { plannedTaskId, equipment: [{ id: "f1-freezer-1", temperature: -20 }, { id: "f1-freezer-2", temperature: -21 }] } } as any);
     try {
       const caller = qualityRouter.createCaller(createContext({ id: 1, name: "Sabrina Esteves", title: "Tec. Qualidade", role: "technician" }));
 
@@ -1592,7 +1593,7 @@ describe("procedimentos de qualidade por fábrica", () => {
 
       expect(dashboard.moduleProgressByFactory.monthly_checklist[0]).toMatchObject({ factoryId: 1, expected: 3, completed: 2, percentage: 66.7, pendingTaskId: plannedTaskId });
       expect(listedTasks.map(task => task.id)).toContain(plannedTaskId);
-      expect(access).toMatchObject({ allowed: true, taskId: plannedTaskId, isPreviousPending: true });
+      expect(access).toMatchObject({ allowed: true, taskId: plannedTaskId, isPreviousPending: false });
       expect(pendingControls.map(task => task.id)).toContain(plannedTaskId);
     } finally {
       entries.splice(-2, 2);
@@ -1600,6 +1601,43 @@ describe("procedimentos de qualidade por fábrica", () => {
       monthlyAreaRows.pop();
       tasks.pop();
     }
+  });
+
+  it("abre em 27/11 o ciclo mensal de 02/11 sem o classificar como retroativo", async () => {
+    const today = new Date("2026-11-27T12:00:00Z");
+    const dueAt = new Date("2026-11-02T12:00:00Z");
+    vi.setSystemTime(today);
+    tasks.push({ id: 5820004, factoryId: 1, status: "pending", dueAt, completedAt: null, module: "monthly_checklist", area: "Plano do Dia", title: "Controlo Mensal novembro F1", responsible: "Sabrina Esteves", assigneeProfileIds: [1] });
+    const caller = qualityRouter.createCaller(createContext({ id: 1, name: "Sabrina Esteves", title: "Tec. Qualidade", role: "technician" }));
+    await expect(caller.controlAuthorization({ module: "monthly_checklist", factoryId: 1, plannedDate: today })).resolves.toMatchObject({ allowed: true, taskId: 5820004, dueAt, isPreviousPending: false });
+    await expect(caller.controlAuthorization({ module: "monthly_checklist", factoryId: 1, plannedDate: today, plannedTaskId: 5820004 })).resolves.toMatchObject({ allowed: true, taskId: 5820004, isPreviousPending: false });
+    const dashboard = await caller.dashboard({ date: today });
+    expect(dashboard.moduleProgressByFactory.monthly_checklist[0]).toMatchObject({ expected: 2, completed: 0, pendingTaskId: 5820004 });
+    expect(dashboard.plannedControls.filter(task => task.module === "monthly_checklist")).toHaveLength(1);
+    const briefing = await qualityRouter.createCaller(createContext()).qualityManagerAiBriefing({});
+    expect(briefing.priorities.overdueTasks.some(task => task.id === 5820004)).toBe(false);
+    expect(briefing.priorities.todayTasks.some(task => task.id === 5820004)).toBe(true);
+  });
+
+  it("agrupa duplicados legados de outubro num único ciclo sem esconder os pontos reais em falta", async () => {
+    vi.setSystemTime(new Date("2026-11-27T12:00:00Z"));
+    for (const [id, day, assignee] of [[27, 2, 1], [28, 15, 2], [29, 21, 1], [30, 28, 2]]) {
+      tasks.push({ id, factoryId: 1, status: "pending", dueAt: new Date(`2026-10-${String(day).padStart(2, "0")}T12:00:00Z`), completedAt: null, module: "monthly_checklist", area: "Plano do Dia", title: "Controlo Mensal outubro F1", responsible: "Equipa", assigneeProfileIds: [assignee] });
+    }
+    entries.push({ id: 782, factoryId: 1, module: "monthly_checklist", area: "Geral", result: "C", completedAt: new Date("2026-10-28T12:00:00Z"), payload: { plannedTaskId: 30, plannedDate: "2026-10-28T12:00:00Z", checklistItemId: 301 } } as any);
+    try {
+      for (const profile of [profileRows[0]!, profileRows[1]!, profileRows[2]!]) {
+        const caller = qualityRouter.createCaller(createContext(profile as any));
+        await expect(caller.controlAuthorization({ module: "monthly_checklist", factoryId: 1, plannedTaskId: 30, plannedDate: new Date("2026-10-31T12:00:00Z") })).resolves.toMatchObject({ allowed: true, taskId: 27, isPreviousPending: true });
+        const pending = await caller.pendingControlTasks({ module: "monthly_checklist", factoryId: 1 });
+        expect(pending).toHaveLength(1);
+        expect(pending[0]?.id).toBe(27);
+      }
+      const dashboard = await qualityRouter.createCaller(createContext()).dashboard({ date: new Date("2026-10-31T12:00:00Z") });
+      expect(dashboard.moduleProgressByFactory.monthly_checklist[0]).toMatchObject({ expected: 2, completed: 1, percentage: 50, pendingTaskId: 27 });
+      const briefing = await qualityRouter.createCaller(createContext()).qualityManagerAiBriefing({});
+      expect(briefing.priorities.overdueTasks.filter(task => [27,28,29,30].includes(task.id))).toHaveLength(1);
+    } finally { entries.pop(); }
   });
 
   it("identifica para cada perfil as revisões retroativas que ainda não abriu", async () => {
@@ -1971,12 +2009,12 @@ describe("procedimentos de qualidade por fábrica", () => {
     const sabrina = qualityRouter.createCaller(createContext({ id: 1, name: "Sabrina Esteves", title: "Tec. Qualidade", role: "technician" }));
 
     const authorization = await sabrina.controlAuthorization({ module: "bphf", factoryId: 1 });
-    await expect(sabrina.createEntry({ module: "bphf", title: "Verificação BPHF", area: "Produção", factoryId: 1, result: "C", performedAt: "2026-08-13", payload: { criterion: "Fardamento" } })).rejects.toMatchObject({ code: "BAD_REQUEST", message: expect.stringMatching(/justificação/i) });
-    await expect(sabrina.createEntry({ module: "bphf", title: "Verificação BPHF", area: "Produção", factoryId: 1, result: "C", retroactiveReason: "technical_unavailability", payload: { criterion: "Fardamento" } })).rejects.toMatchObject({ code: "BAD_REQUEST", message: expect.stringMatching(/data real/i) });
-    await expect(sabrina.createEntry({ module: "bphf", title: "Verificação BPHF", area: "Produção", factoryId: 1, result: "C", performedAt: "2026-08-13", retroactiveReason: "verified_not_registered", payload: { criterion: "Fardamento" } })).resolves.toMatchObject({ success: true });
+    await expect(sabrina.createEntry({ module: "bphf", title: "Verificação BPHF", area: "Produção T", factoryId: 1, result: "C", performedAt: "2026-08-13", payload: { criterion: "Fardamento" } })).rejects.toMatchObject({ code: "BAD_REQUEST", message: expect.stringMatching(/justificação/i) });
+    await expect(sabrina.createEntry({ module: "bphf", title: "Verificação BPHF", area: "Produção T", factoryId: 1, result: "C", retroactiveReason: "technical_unavailability", payload: { criterion: "Fardamento" } })).rejects.toMatchObject({ code: "BAD_REQUEST", message: expect.stringMatching(/data real/i) });
+    await expect(sabrina.createEntry({ module: "bphf", title: "Verificação BPHF", area: "Produção T", factoryId: 1, result: "C", performedAt: "2026-08-13", retroactiveReason: "verified_not_registered", payload: { criterion: "Fardamento" } })).resolves.toMatchObject({ success: true });
 
     expect(authorization).toMatchObject({ allowed: true, taskId: 77, dueAt: previousDueAt, isPreviousPending: true });
-    expect(dbInserts.at(-1)).toMatchObject({ completedAt: new Date("2026-08-13T12:00:00"), payload: { criterion: "Fardamento", plannedTaskId: 77, plannedDate: previousDueAt.toISOString(), registeredAgainstPreviousPlan: true, actualVerificationDate: "2026-08-13", retroactiveJustification: { code: "verified_not_registered", label: "Controlo verificado no dia agendado, mas não registado", details: null } } });
+    expect(dbInserts.at(-1)).toMatchObject({ completedAt: new Date("2026-08-13T12:00:00"), payload: { criterion: "Estado de limpeza e conservação do fardamento", plannedTaskId: 77, plannedDate: previousDueAt.toISOString(), registeredAgainstPreviousPlan: true, actualVerificationDate: "2026-08-13", retroactiveJustification: { code: "verified_not_registered", label: "Controlo verificado no dia agendado, mas não registado", details: null } } });
   });
 
   it("prioriza o Plano do Dia atual e abre uma pendência específica apenas quando é solicitada", async () => {
@@ -2036,10 +2074,10 @@ describe("procedimentos de qualidade por fábrica", () => {
     const caller = qualityRouter.createCaller(createContext({ id: 1, name: "Sabrina Esteves", title: "Tec. Qualidade", role: "technician" }));
     try {
       const authorization = await caller.controlAuthorization({ module: "temperature_controls", factoryId: 1, plannedTaskId: 89 });
-      await caller.createEntry({ module: "temperature_controls", title: "Temperaturas antecipadas", area: "Área da Qualidade", factoryId: 1, result: "C", plannedTaskId: 89, payload: { equipment: [{ id: "f1-freezer-1" }, { id: "f1-freezer-2" }] } });
+      await caller.createEntry({ module: "temperature_controls", title: "Temperaturas antecipadas", area: "Área da Qualidade", factoryId: 1, result: "C", plannedTaskId: 89, payload: { equipment: [{ id: "f1-freezer-1", temperature: -20 }, { id: "f1-freezer-2", temperature: -21 }] } });
 
       expect(authorization).toMatchObject({ allowed: true, taskId: 89, dueAt: futureDueAt, isPreviousPending: false, isFuturePlanned: true });
-      expect(dbInserts.at(-1)).toMatchObject({ payload: { equipment: [{ id: "f1-freezer-1" }, { id: "f1-freezer-2" }], plannedTaskId: 89, plannedDate: futureDueAt.toISOString(), registeredAgainstPreviousPlan: false, registeredAheadOfPlannedDate: true, actualVerificationDate: "2026-08-14" } });
+      expect(dbInserts.at(-1)).toMatchObject({ payload: { equipment: [{ id: "f1-freezer-1", temperature: -20 }, { id: "f1-freezer-2", temperature: -21 }], plannedTaskId: 89, plannedDate: futureDueAt.toISOString(), registeredAgainstPreviousPlan: false, registeredAheadOfPlannedDate: true, actualVerificationDate: "2026-08-14" } });
       expect(dbUpdates.at(-1)).toMatchObject({ status: "completed", completedByProfileId: 1, completedByName: "Sabrina Esteves" });
     } finally {
       entries.splice(initialEntryCount);
@@ -2897,8 +2935,8 @@ describe("procedimentos de qualidade por fábrica", () => {
     const dailyPoint = points.find((item) => item.id === 1);
     const weeklyPoint = points.find((item) => item.id === 2);
 
-    expect(dailyPoint?.nextInspectionAt.toISOString().slice(0, 10)).toBe("2026-08-17");
-    expect(weeklyPoint?.nextInspectionAt.toISOString().slice(0, 10)).toBe("2026-08-14");
+    expect(lisbonDateInputValue(dailyPoint!.nextInspectionAt)).toBe("2026-08-17");
+    expect(lisbonDateInputValue(weeklyPoint!.nextInspectionAt)).toBe("2026-08-14");
   });
 
   it("calcula o próximo ciclo pela data efetiva de uma inspeção retroativa, e não pela hora de gravação", async () => {
@@ -2925,11 +2963,32 @@ describe("procedimentos de qualidade por fábrica", () => {
       const caller = qualityRouter.createCaller(createContext());
       const point = (await caller.listFragileItems({ factoryId: 1 })).find((item) => item.id === 700);
       expect(point?.lastInspectionAt?.toISOString().slice(0, 10)).toBe("2026-08-14");
-      expect(point?.nextInspectionAt.toISOString().slice(0, 10)).toBe("2026-08-21");
+      expect(lisbonDateInputValue(point!.nextInspectionAt)).toBe("2026-08-21");
     } finally {
       entries.pop();
       fragile.pop();
     }
+  });
+
+  it("volta a vencer em 27/11 quando a inspeção semanal de 20/11 só é registada em 23/11", async () => {
+    vi.setSystemTime(new Date("2026-11-27T12:00:00Z"));
+    const point = { id: 870, factoryId: 1, periodicity: "S", location: "Produção T", name: "Ponto de ciclo semanal", status: "active" };
+    fragile.push(point);
+    entries.push({ id: 871, factoryId: 1, module: "fragile_items", area: "Produção T", result: "C", completedAt: new Date("2026-11-23T12:00:00Z"), payload: { fragileItemId: 870, plannedDate: "2026-11-20T12:00:00Z", actualVerificationDate: "2026-11-23" } } as any);
+    try {
+      const caller = qualityRouter.createCaller(createContext());
+      const item = (await caller.listFragileItems({ factoryId: 1 })).find(item => item.id === 870)!;
+      expect(lisbonDateInputValue(item.lastInspectionAt!)).toBe("2026-11-23");
+      expect(lisbonDateInputValue(item.lastCycleAt!)).toBe("2026-11-20");
+      expect(lisbonDateInputValue(item.nextInspectionAt)).toBe("2026-11-27");
+      const pending = (await caller.fragilePending({ factoryId: 1 })).find(item => item.id === 870)!;
+      expect(lisbonDateInputValue(pending.dueAt)).toBe("2026-11-27");
+      const coverage = buildPlannedCoverage({ module: "fragile_items", factoryId: 1, dueAt: new Date("2026-11-27T12:00:00Z") }, entries, [], [], [], [], [], [], fragile as any);
+      expect(coverage).toContain(JSON.stringify(["fragile", 870]));
+      entries.push({ id: 872, factoryId: 1, module: "fragile_items", area: "Produção T", result: "C", completedAt: new Date("2026-11-27T12:00:00Z"), payload: { fragileItemId: 870, plannedDate: "2026-11-27T12:00:00Z", actualVerificationDate: "2026-11-27" } } as any);
+      expect((await caller.fragilePending({ factoryId: 1 })).some(item => item.id === 870)).toBe(false);
+      entries.pop();
+    } finally { entries.pop(); fragile.pop(); }
   });
 
   it("calcula as pendências de quebráveis a partir da última inspeção de cada ponto", async () => {
@@ -3646,8 +3705,8 @@ describe("procedimentos de qualidade por fábrica", () => {
     const pending = await caller.fragilePending({ referenceDate: friday });
 
     expect(pending.map((item) => item.periodicity)).toEqual(expect.arrayContaining(["S", "M"]));
-    expect(pending.filter((item) => item.periodicity === "S")[0]?.dueAt.toISOString().slice(0, 10)).toBe("2026-08-14");
-    expect(pending.filter((item) => item.periodicity === "M")[0]?.dueAt.toISOString().slice(0, 10)).toBe("2026-08-14");
+    expect(lisbonDateInputValue(pending.filter((item) => item.periodicity === "S")[0]!.dueAt)).toBe("2026-08-14");
+    expect(lisbonDateInputValue(pending.filter((item) => item.periodicity === "M")[0]!.dueAt)).toBe("2026-08-14");
   });
 
   it("atualiza o ponto de quebráveis e guarda a imagem de referência associada", async () => {
@@ -3660,13 +3719,17 @@ describe("procedimentos de qualidade por fábrica", () => {
     expect(dbUpdates[1]).toMatchObject({ referenceImageKey: "fragile-reference/1.png", referenceImageUrl: "/manus-storage/fragile-reference/1.png", referenceImageName: "porta.png" });
   });
 
-  it("permite a um técnico editar e eliminar um ponto de quebráveis", async () => {
-    const caller = qualityRouter.createCaller(createContext({ id: 1, name: "Sabrina Esteves", title: "Tec. Qualidade", role: "technician" }));
+  it("reserva a gestão de pontos de quebráveis à Responsável de Qualidade", async () => {
+    const technician = qualityRouter.createCaller(createContext({ id: 1, name: "Sabrina Esteves", title: "Tec. Qualidade", role: "technician" }));
+    await expect(technician.updateFragileItem({ id: 1, name: "Ponto alterado", location: "Produção", factoryId: 1, periodicity: "D", itemType: "Vidro" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(technician.deleteFragileItem({ id: 1 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(technician.addFragileItem({ name: "Novo ponto", location: "Produção", factoryId: 1, periodicity: "S", itemType: "Vidro" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(dbUpdates).toHaveLength(0);
+    expect(dbInserts).toHaveLength(0);
+    const caller = qualityRouter.createCaller(createContext());
     await caller.updateFragileItem({ id: 1, name: "Portas forno anelar — revista", location: "Produção", factoryId: 1, periodicity: "D", itemType: "Vidro" });
     await caller.deleteFragileItem({ id: 1 });
-
-    expect(dbUpdates[0]).toMatchObject({ name: "Portas forno anelar — revista", location: "Produção", factoryId: 1 });
-    expect(dbUpdates[1]).toEqual({ status: "inactive" });
+    expect(dbUpdates).toEqual(expect.arrayContaining([expect.objectContaining({ name: "Portas forno anelar — revista", location: "Produção", factoryId: 1 }), { status: "inactive" }]));
   });
 
   it("aceita fotografia de evidência de dano apenas num controlo de Quebráveis autorizado", async () => {
@@ -3681,10 +3744,10 @@ describe("procedimentos de qualidade por fábrica", () => {
   });
 
   it("cria um ponto de quebráveis com fábrica, área e periodicidade", async () => {
-    const caller = qualityRouter.createCaller(createContext({ id: 1, name: "Sabrina Esteves", title: "Tec. Qualidade", role: "technician" }));
+    const caller = qualityRouter.createCaller(createContext());
     const result = await caller.addFragileItem({ name: "Proteção acrílica da linha", location: "Embalamento primário", factoryId: 3, periodicity: "Q", itemType: "Plástico rígido" });
     expect(result).toEqual({ success: true });
-    expect(dbInserts[0]).toMatchObject({ name: "Proteção acrílica da linha", location: "Embalamento primário", factoryId: 3, periodicity: "Q", itemType: "Plástico rígido", status: "active", createdBy: "quality-admin", createdByProfileId: 1, createdByName: "Sabrina Esteves", updatedByName: "Sabrina Esteves" });
+    expect(dbInserts[0]).toMatchObject({ name: "Proteção acrílica da linha", location: "Embalamento primário", factoryId: 3, periodicity: "Q", itemType: "Plástico rígido", status: "active", createdBy: "quality-admin", createdByProfileId: 3, createdByName: "Joana Pina", updatedByName: "Joana Pina" });
   });
 
   it("extrai cliente, número e linhas de produto de uma encomenda PDF", async () => {

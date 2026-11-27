@@ -58,11 +58,8 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import {
   MODULES,
-  SENSORY_FIELDS,
-  suggestionLocationsForFactory,
 } from "@/lib/quality";
 import {
-  FOOD_DEFENSE_CRITERIA,
   FOOD_DEFENSE_RISK_GUIDANCE,
 } from "@/lib/foodDefenseCatalog";
 import {
@@ -79,8 +76,8 @@ import {
 import { trpc } from "@/lib/trpc";
 import { useQualityAccess } from "@/contexts/QualityAccessContext";
 import { FragileOperationsPanel } from "@/components/quality/FragileOperationsPanel";
-import { DISPATCH_CONTROL_CATALOG } from "@shared/dispatch-control";
-import { weeklyChecklistAreaProgress, weeklyChecklistEntryFields, weeklyChecklistItemsForFactory } from "@shared/weekly-checklist";
+import { catalogAreasForFactory, catalogPointsForFactory, type ConfigurableControlModule } from "@shared/control-catalog";
+import { weeklyChecklistAreaProgress, weeklyChecklistEntryFields } from "@shared/weekly-checklist";
 import { weeklyChecklistSaveErrorMessage } from "@/lib/weeklyChecklistErrors";
 import {
   AlertTriangle,
@@ -187,6 +184,34 @@ export const ControlFactoryContext = React.createContext<ControlFactoryScope>({
   setFactoryId: () => undefined,
 });
 const useControlFactory = () => React.useContext(ControlFactoryContext);
+
+/** The API supplies either the published task snapshot or the current catalogue.
+ * Never substitute client constants after a query error: recording must fail closed. */
+function useControlCatalog(module: ConfigurableControlModule, plannedTaskId?: number, common = false) {
+  const { factoryId } = useControlFactory();
+  const query = trpc.controlConfiguration.catalog.useQuery({ module, plannedTaskId });
+  const ready = Boolean(query.data && query.data.module === module && !query.isLoading && !query.isError);
+  const points = useMemo(() => ready && query.data
+    ? catalogPointsForFactory(query.data, common ? 0 : Number(factoryId) || 0)
+    : [], [query.data, ready, common, factoryId]);
+  const areas = useMemo(() => ready && query.data
+    ? catalogAreasForFactory(query.data, common ? 0 : Number(factoryId) || 0)
+    : [], [query.data, ready, common, factoryId]);
+  const requireReady = () => {
+    if (ready) return true;
+    toast.error(query.isError ? "Não foi possível confirmar a configuração. Atualize-a antes de registar." : "Aguarde o carregamento da configuração do controlo.");
+    return false;
+  };
+  return { query, ready, points, areas, requireReady };
+}
+
+function ControlCatalogNotice({ catalog }: { catalog: ReturnType<typeof useControlCatalog> }) {
+  if (catalog.ready) return null;
+  return <div role={catalog.query.isError ? "alert" : "status"} className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+    <p>{catalog.query.isError ? "Não foi possível carregar a configuração do controlo. O registo está bloqueado para preservar o plano publicado." : "A carregar a configuração do controlo…"}</p>
+    {catalog.query.isError && <Button type="button" variant="outline" className="mt-3" onClick={() => void catalog.query.refetch()}>Atualizar configuração</Button>}
+  </div>;
+}
 type ControlOperationalDateScope = {
   dateKey: string;
   setDateKey: (value: string) => void;
@@ -437,6 +462,13 @@ function DailyControlResults({
   const dateLabel = operationalDate.toLocaleDateString("pt-PT");
   const isSensory = module === "sensory";
   const isBphf = module === "bphf";
+  const bphfHistoryCatalog = trpc.controlConfiguration.catalog.useQuery({ module: "bphf" }, { enabled: isBphf });
+  const bphfHistoryLabels: Record<string, string> = {
+    "Estado de limpeza e conservação do fardamento": "Fardamento",
+    "Higienização das mãos dos manipuladores": "Mãos",
+    "Cumprimento geral das regras de BPHF": "Geral",
+    "Estado de limpeza e organização dos cacifos do pessoal e de trabalho": "Cacifos",
+  };
   const isInternalAnalysis = module === "internal_analysis";
   const isDispatch = module === "dispatch_control";
   const isFragile = module === "fragile_items";
@@ -936,19 +968,8 @@ function DailyControlResults({
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="all">Todos os tipos</SelectItem>
-                        {BPHF_CRITERIA.map(criterion => (
-                          <SelectItem key={criterion} value={criterion}>
-                            {criterion ===
-                            "Estado de limpeza e conservação do fardamento"
-                              ? "Fardamento"
-                              : criterion ===
-                                  "Higienização das mãos dos manipuladores"
-                                ? "Higienização das mãos"
-                                : criterion ===
-                                    "Cumprimento geral das regras de BPHF"
-                                  ? "Cumprimento BPHF"
-                                  : "Cacifos"}
-                          </SelectItem>
+                        {Array.from(new Set([...(bphfHistoryCatalog.data?.points ?? []).filter(point => point.active).map(point => point.label), ...results.map(entry => typeof entry.payload?.criterion === "string" ? entry.payload.criterion : entry.title)])).map(criterion => (
+                          <SelectItem key={criterion} value={criterion}>{bphfHistoryLabels[criterion] ?? criterion}</SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
@@ -1913,6 +1934,7 @@ function ModuleHeader({
   children?: React.ReactNode;
 }) {
   const { factories, factoryId, setFactoryId } = useControlFactory();
+  const { canManage } = useQualityAccess();
   const { dateKey, setDateKey } = useControlOperationalDate();
   const helpAnchor =
     (
@@ -2079,6 +2101,11 @@ function ModuleHeader({
               </Select>
             </div>
           )}
+          {canManage && <Link href={`/configuracao?control=${helpAnchor}`}>
+            <Button variant={critical ? "outline" : "secondary"} className={critical ? "border-red-200 bg-white text-red-800 hover:bg-red-100" : "bg-slate-800 text-white hover:bg-slate-700"}>
+              <SlidersHorizontal className="mr-2 h-4 w-4" />Configurar controlo
+            </Button>
+          </Link>}
           <Link href={`/ajuda#${helpAnchor}`}>
             <Button
               variant={critical ? "outline" : "secondary"}
@@ -2592,8 +2619,7 @@ export default function ModuleControl() {
         .filter(
           area =>
             area.group === "bphf" &&
-            area.factoryId === Number(factoryId) &&
-            ["Embalagem", "Limpeza", "Produção"].includes(area.name)
+            area.factoryId === Number(factoryId)
         )
         .map(area => area.name) ?? [])
     : [];
@@ -2804,7 +2830,7 @@ export default function ModuleControl() {
   };
   const scopedCreateEntry = {
     isPending: createEntry.isPending,
-    mutate: (input: any) => {
+    mutate: (input: any, options?: Parameters<typeof createEntry.mutate>[1]) => {
       const datedInput = withRetroactiveJustification(input);
       if (!datedInput) return;
       const taskInput = datedInput.plannedTaskId ?? authorization.data?.taskId
@@ -2814,12 +2840,12 @@ export default function ModuleControl() {
               datedInput.plannedTaskId ?? authorization.data?.taskId,
           }
         : datedInput;
-      if (isSharedControl) return createEntry.mutate(taskInput);
+      if (isSharedControl) return createEntry.mutate(taskInput, options);
       if (!factoryId)
         return toast.error(
           "Selecione a fábrica ou linha antes de registar o controlo."
         );
-      createEntry.mutate({ ...taskInput, factoryId: Number(factoryId) });
+      createEntry.mutate({ ...taskInput, factoryId: Number(factoryId) }, options);
     },
     mutateAsync: async (input: any) => {
       const datedInput = withRetroactiveJustification(input);
@@ -2846,14 +2872,19 @@ export default function ModuleControl() {
   };
   const props = {
     createEntry: scopedCreateEntry,
-    plannedTaskId: authorization.data?.taskId,
+    plannedTaskId: plannedTaskId ?? authorization.data?.taskId,
     referenceDate: authorization.data?.dueAt,
     bphfCriteria: authorization.data?.bphfCriteria,
     bphfCriterionTaskIds: authorization.data?.bphfCriterionTaskIds,
     metalDetectorLines: authorization.data?.metalDetectorLines,
+    pendingTasks: (pendingTasks.data ?? []) as PendingControlTask[],
+    pendingTasksLoading: pendingTasks.isLoading,
     foodDefenseEntries:
       module === "food_defense"
-        ? ((dailyResults.data?.entries ?? []) as DailyControlEntry[])
+        ? ((dailyResults.data?.entries ?? []) as DailyControlEntry[]).filter(entry => {
+            const selectedTaskId = plannedTaskId ?? authorization.data?.taskId;
+            return !selectedTaskId || Number(entry.payload?.plannedTaskId) === selectedTaskId;
+          })
         : [],
   };
   if (resultsOnly)
@@ -2927,7 +2958,12 @@ export default function ModuleControl() {
         >
           <div className="app-grid min-h-full -m-4 p-4 md:-m-6 md:p-6">
             <section className="mx-auto max-w-5xl space-y-6">
-              <ControlAccessBlocked
+              {module === "monthly_checklist" ? <MonthlyChecklistV2
+                {...props}
+                registrationAllowed={Boolean(authorization.data?.allowed) && !authorization.isLoading}
+                authorizationLoading={authorization.isLoading}
+                authorizationReason={authorization.data?.reason}
+              /> : <ControlAccessBlocked
                 module={config.id as keyof typeof CONTROL_ICONS}
                 label={config.label}
                 description={config.description}
@@ -2942,7 +2978,7 @@ export default function ModuleControl() {
                 operationalDate={progressDateInput}
                 resultsLoading={dailyResults.isLoading}
                 requiresFactory={!isSharedControl && !factoryId}
-              />
+              />}
             </section>
           </div>
         </ModuleProgressContext.Provider>
@@ -2993,14 +3029,14 @@ export default function ModuleControl() {
                   : null
               }
             />
-            <ControlScheduleSummary
+            {module !== "monthly_checklist" && <ControlScheduleSummary
               module={module}
               operationalDate={progressDateInput}
               isPreviousPending={Boolean(authorization.data?.isPreviousPending)}
               isFuturePlanned={Boolean(authorization.data?.isFuturePlanned)}
               pendingTasks={(pendingTasks.data ?? []) as PendingControlTask[]}
               isLoading={pendingTasks.isLoading}
-            />
+            />}
             {module === "bphf" && (
               <Bphf {...props} areas={bphfAreasForFactory} />
             )}
@@ -3029,7 +3065,7 @@ export default function ModuleControl() {
                   {...props}
                   factoryId={factoryId}
                   referenceDate={progressDateInput}
-                  plannedTaskId={authorization.data?.taskId}
+                  plannedTaskId={plannedTaskId ?? authorization.data?.taskId}
                   showHeader={false}
                 />
               </>
@@ -3037,7 +3073,7 @@ export default function ModuleControl() {
             {module === "dispatch_control" && (
               <DispatchControl
                 operationalDateKey={operationalDateKey}
-                plannedTaskId={authorization.data?.taskId}
+                plannedTaskId={plannedTaskId ?? authorization.data?.taskId}
                 isPreviousPending={Boolean(authorization.data?.isPreviousPending)}
                 performedAt={
                   authorization.data?.isPreviousPending
@@ -3466,13 +3502,15 @@ function BphfLegacy({ createEntry, areas }: any) {
 
 export function Bphf({
   createEntry,
-  areas,
+  areas: legacyAreas,
   plannedTaskId,
   referenceDate,
   bphfCriteria,
   bphfCriterionTaskIds,
 }: any) {
   const { factoryId } = useControlFactory();
+  const catalog = useControlCatalog("bphf", plannedTaskId);
+  const areas = catalog.areas.map(area => area.name);
   const employees = trpc.quality.listBphfInspectionEmployees.useQuery();
   const utils = trpc.useUtils();
   const [areasByCriterion, setAreasByCriterion] = useState<
@@ -3486,9 +3524,7 @@ export function Bphf({
   >({});
   const [openEmployeeSearchCriterion, setOpenEmployeeSearchCriterion] =
     useState<string | null>(null);
-  const [results, setResults] = useState<Record<string, Result | "">>(() =>
-    Object.fromEntries(BPHF_CRITERIA.map(criterion => [criterion, ""]))
-  );
+  const [results, setResults] = useState<Record<string, Result | "">>({});
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [evidenceByCriterion, setEvidenceByCriterion] = useState<
     Record<string, VerificationEvidencePhoto[]>
@@ -3505,13 +3541,10 @@ export function Bphf({
     [referenceDate]
   );
   const operationalDateLabel = operationalDate.toLocaleDateString("pt-PT");
-  const plannedCriteria = useMemo(
-    () =>
-      Array.isArray(bphfCriteria)
-        ? BPHF_CRITERIA.filter(criterion => bphfCriteria.includes(criterion))
-        : [...BPHF_CRITERIA],
-    [bphfCriteria]
-  );
+  const plannedPoints = useMemo(() => catalog.points.filter(point =>
+    !Array.isArray(bphfCriteria) || bphfCriteria.includes(point.id) || bphfCriteria.includes(point.label)
+  ), [catalog.points, bphfCriteria]);
+  const plannedCriteria = useMemo(() => plannedPoints.map(point => point.id), [plannedPoints]);
   const bphfPlannedTaskIds = useMemo(
     () =>
       Array.from(
@@ -3555,12 +3588,12 @@ export function Bphf({
           criterion,
           new Set(
             (inspections.data ?? [])
-              .filter(inspection => inspection.criterion === criterion)
+              .filter(inspection => inspection.criterion === criterion || inspection.criterion === plannedPoints.find(point => point.id === criterion)?.label)
               .map(inspection => inspection.area)
           ),
         ])
       ),
-    [inspections.data, plannedCriteria]
+    [inspections.data, plannedCriteria, plannedPoints]
   );
   const addEmployee = trpc.quality.addBphfInspectionEmployee.useMutation({
     onSuccess: employee => {
@@ -3603,14 +3636,18 @@ export function Bphf({
     setNewEmployeeName("");
     setEmployeeDialogOpen(true);
   };
-  async function registerCriterion(criterion: (typeof BPHF_CRITERIA)[number]) {
+  async function registerCriterion(criterion: string) {
+    if (!catalog.requireReady()) return;
+    const point = plannedPoints.find(point => point.id === criterion);
+    if (!point) return toast.error("O critério não pertence à configuração deste plano.");
+    const sourcePointId = (point as typeof point & { sourcePointId?: string }).sourcePointId ?? point.id;
     const area = areasByCriterion[criterion];
     const collaboratorId = collaboratorsByCriterion[criterion];
     const result = results[criterion];
     const collaborator = employees.data?.find(
       employee => String(employee.id) === collaboratorId
     );
-    if (!area) return toast.error("Selecione a área verificada neste ponto.");
+    if (!area || !point.areas.includes(area)) return toast.error("Selecione a área verificada neste ponto.");
     if (result !== "N/A" && !collaborator)
       return toast.error("Selecione o colaborador inspecionado neste ponto.");
     if (!result)
@@ -3621,13 +3658,17 @@ export function Bphf({
       return toast.error("Inclua uma observação para o resultado NC.");
     await createEntry.mutateAsync({
       module: "bphf",
-      plannedTaskId: bphfCriterionTaskIds?.[criterion] ?? plannedTaskId,
-      title: criterion,
+      plannedTaskId: bphfCriterionTaskIds?.[criterion] ?? bphfCriterionTaskIds?.[point.label] ?? plannedTaskId,
+      title: point.label.slice(0, 180),
       area,
       result,
       notes: notes[criterion] || undefined,
       payload: {
-        criterion,
+        criterion: point.label,
+        criterionId: sourcePointId,
+        bphfCriterionId: sourcePointId,
+        criterionLabel: point.label,
+        catalogPointId: sourcePointId,
         collaboratorId: collaborator?.id,
         collaboratorName: collaborator?.name ?? "Não aplicável",
         evidencePhotos: evidenceByCriterion[criterion] ?? [],
@@ -3656,6 +3697,7 @@ export function Bphf({
         description="Registe as inspeções BPHF previstas no Plano do Dia por Área/Zona e colaborador. Pode acrescentar verificações adicionais às inspeções planeadas."
         icon={ShieldCheck}
       />
+      <ControlCatalogNotice catalog={catalog} />
       <Card className="border border-teal-100 bg-teal-50/70 shadow-sm">
         <CardContent className="grid gap-4 p-5 md:grid-cols-2">
           <div>
@@ -3686,7 +3728,10 @@ export function Bphf({
         </CardContent>
       </Card>
       <div className="space-y-5">
-        {plannedCriteria.map((criterion, index) => {
+        {plannedPoints.map((point, index) => {
+          const criterion = point.id;
+          const criterionLabel = point.label;
+          const areas = point.areas;
           const completedAreas =
             completedAreasByCriterion.get(criterion) ?? new Set<string>();
           const pendingAreas = areas.filter(
@@ -3721,12 +3766,12 @@ export function Bphf({
                     </span>
                     <div>
                       <div className="flex items-start gap-1.5">
-                        <p className="font-medium">{criterion}</p>
+                        <p className="font-medium">{criterionLabel}</p>
                         <ContextualHelpIcon
-                          label={`Explicação do critério BPHF: ${criterion}`}
+                          label={`Explicação do critério BPHF: ${criterionLabel}`}
                           className="mt-0.5 shrink-0"
                         >
-                          {BPHF_CRITERIA_HELP[criterion]}
+                          {BPHF_CRITERIA_HELP[criterionLabel as keyof typeof BPHF_CRITERIA_HELP] ?? "Verifique este critério nas áreas atribuídas pela configuração do plano."}
                         </ContextualHelpIcon>
                       </div>
                       <p className="mt-1 text-sm text-muted-foreground">
@@ -3782,7 +3827,7 @@ export function Bphf({
                         >
                           <SelectTrigger
                             id={`bphf-area-${index}`}
-                            aria-label={`Área verificada para ${criterion}`}
+                            aria-label={`Área verificada para ${criterionLabel}`}
                           >
                             <SelectValue placeholder="Selecione a área" />
                           </SelectTrigger>
@@ -3823,7 +3868,7 @@ export function Bphf({
                                   openEmployeeSearchCriterion === criterion
                                 }
                                 aria-controls={`bphf-employee-options-${index}`}
-                                aria-label={`Selecione o colaborador para ${criterion}`}
+                                aria-label={`Selecione o colaborador para ${criterionLabel}`}
                                 value={
                                   result === "N/A"
                                     ? "Não aplicável"
@@ -3905,7 +3950,7 @@ export function Bphf({
                             type="button"
                             variant="outline"
                             size="icon"
-                            aria-label={`Adicionar colaborador para ${criterion}`}
+                            aria-label={`Adicionar colaborador para ${criterionLabel}`}
                             onClick={() => openEmployeeDialog(criterion)}
                             disabled={result === "N/A"}
                           >
@@ -3966,7 +4011,7 @@ export function Bphf({
                       type="button"
                       className="w-full"
                       disabled={
-                        createEntry.isPending ||
+                        !catalog.ready || createEntry.isPending ||
                         !areasByCriterion[criterion] ||
                         !result ||
                         (result !== "N/A" &&
@@ -4119,8 +4164,10 @@ const newMetalProduct = (): MetalProductCheck => ({
   evidencePhotos: [],
 });
 
-function MetalDetectors({ createEntry, areas, referenceDate, metalDetectorLines }: any) {
+function MetalDetectors({ createEntry, areas: legacyAreas, referenceDate, metalDetectorLines, plannedTaskId }: any) {
   const { factoryId } = useControlFactory();
+  const catalog = useControlCatalog("metal_detectors", plannedTaskId);
+  const areas = catalog.points.map(point => point.label);
   const [area, setArea] = useState("");
   const [products, setProducts] = useState<MetalProductCheck[]>([
     newMetalProduct(),
@@ -4171,6 +4218,7 @@ function MetalDetectors({ createEntry, areas, referenceDate, metalDetectorLines 
     );
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!catalog.requireReady()) return;
     if (!area)
       return toast.error("Selecione a linha ou área antes de registar.");
     const incomplete = products.find(
@@ -4191,11 +4239,13 @@ function MetalDetectors({ createEntry, areas, referenceDate, metalDetectorLines 
       products.map(item =>
         createEntry.mutateAsync({
           module: "metal_detectors",
-          title: `Detetor de metais — ${area} · ${item.product}`,
+          plannedTaskId,
+          title: `Detetor de metais — ${area} · ${item.product}`.slice(0, 180),
           area,
           result: item.result as "C" | "NC",
           notes: item.notes || undefined,
           payload: {
+            catalogPointId: catalog.points.find(point => point.label === area)?.id,
             product: item.product,
             lot: item.lot || null,
             productValidation: item.result,
@@ -4220,6 +4270,7 @@ function MetalDetectors({ createEntry, areas, referenceDate, metalDetectorLines 
         icon={Gauge}
         critical
       />
+      <ControlCatalogNotice catalog={catalog} />
       <Card className="border border-teal-100 bg-teal-50/70 shadow-sm">
         <CardContent className="grid gap-4 p-5 md:grid-cols-2">
           <div>
@@ -4444,14 +4495,7 @@ function MetalDetectors({ createEntry, areas, referenceDate, metalDetectorLines 
   );
 }
 
-type SensoryScores = {
-  aspeto: number;
-  fimDeBoca: number;
-  cor: number;
-  cheiro: number;
-  textura: number;
-  sabor: number;
-};
+type SensoryScores = Record<string, number>;
 type SensoryProductCheck = {
   product: string;
   lot: string;
@@ -4461,55 +4505,38 @@ type SensoryProductCheck = {
   notes: string;
   evidencePhotos: VerificationEvidencePhoto[];
 };
-const newSensoryScores = (): SensoryScores => ({
-  aspeto: 3,
-  fimDeBoca: 3,
-  cor: 3,
-  cheiro: 3,
-  textura: 3,
-  sabor: 3,
+const newSensoryProduct = (criterionIds: string[] = []): SensoryProductCheck => ({
+  product: "", lot: "", validity: "", collaboratorId: "none",
+  scores: Object.fromEntries(criterionIds.map(id => [id, 3])), notes: "", evidencePhotos: [],
 });
-const newSensoryProduct = (): SensoryProductCheck => ({
-  product: "",
-  lot: "",
-  validity: "",
-  collaboratorId: "none",
-  scores: newSensoryScores(),
-  notes: "",
-  evidencePhotos: [],
-});
-const SENSORY_WEIGHT_VALUES: SensoryScores = {
-  aspeto: 0.1,
-  fimDeBoca: 0.15,
-  cor: 0.15,
-  cheiro: 0.1,
-  textura: 0.1,
-  sabor: 0.4,
-};
-function sensoryCalculation(scores: SensoryScores) {
-  const weightedScore = Object.entries(SENSORY_WEIGHT_VALUES).reduce(
-    (total, [key, weight]) =>
-      total + scores[key as keyof SensoryScores] * weight,
-    0
-  );
-  return {
-    scoreOnFive: Number(weightedScore.toFixed(2)),
-    percentage: Number((weightedScore * 20).toFixed(1)),
-  };
+function sensoryCalculation(scores: SensoryScores, fields: Array<{ key: string; weight: number }>) {
+  const weightedScore = fields.reduce((total, field) => total + (scores[field.key] ?? 3) * field.weight / 100, 0);
+  return { scoreOnFive: Number(weightedScore.toFixed(2)), percentage: Number((weightedScore * 20).toFixed(1)) };
 }
 
-function Sensory({ createEntry }: any) {
+function Sensory({ createEntry, plannedTaskId }: any) {
+  const { factoryId } = useControlFactory();
+  const catalog = useControlCatalog("sensory", plannedTaskId);
+  const fields = useMemo(() => catalog.points.map(point => ({ key: point.id, label: point.label, weight: point.weight ?? 0 })), [catalog.points]);
+  const validWeights = fields.length > 0 && fields.every(field => Number.isFinite(field.weight) && field.weight >= 0) && Math.abs(fields.reduce((total, field) => total + field.weight, 0) - 100) < 0.000001;
+  const [area, setArea] = useState("");
+  const areaNames = catalog.areas.map(area => area.name);
+  useEffect(() => { setArea(current => areaNames.includes(current) ? current : areaNames[0] ?? ""); }, [areaNames.join("|")]);
   const sensoryCollaborators =
     trpc.quality.listBphfInspectionEmployees?.useQuery?.() ?? {
       data: [],
     };
   const collaborators = sensoryCollaborators.data ?? [];
   const [products, setProducts] = useState<SensoryProductCheck[]>([
-    newSensoryProduct(),
+    newSensoryProduct(fields.map(field => field.key)),
   ]);
+  const fieldsKey = fields.map(field => field.key).join("|");
+  useEffect(() => {
+    setProducts(current => current.map(product => ({ ...product, scores: Object.fromEntries(fields.map(field => [field.key, product.scores[field.key] ?? 3])) })));
+  }, [fieldsKey, factoryId, plannedTaskId]);
   const calculations = useMemo(
-    () => products.map(item => sensoryCalculation(item.scores)),
-    [products]
+    () => products.map(item => sensoryCalculation(item.scores, fields)),
+    [products, fields]
   );
   const updateProduct = (
     index: number,
@@ -4522,6 +4549,9 @@ function Sensory({ createEntry }: any) {
     );
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!catalog.requireReady()) return;
+    if (!validWeights) return toast.error("Os pesos dos critérios desta fábrica devem totalizar 100%.");
+    if (!area || !areaNames.includes(area)) return toast.error("Selecione uma área de avaliação configurada.");
     if (!products.length)
       return toast.error("Adicione pelo menos um produto para verificar.");
     const incomplete = products.find(
@@ -4549,7 +4579,8 @@ function Sensory({ createEntry }: any) {
         return createEntry.mutateAsync({
           module: "sensory",
           title: `Controlo sensorial — ${item.product.trim()}`,
-          area: "Controlo sensorial",
+          area,
+          plannedTaskId,
           result,
           notes: item.notes.trim() || undefined,
           payload: {
@@ -4560,14 +4591,9 @@ function Sensory({ createEntry }: any) {
             collaboratorName: collaborator?.name,
             scores: item.scores,
             calculation,
-            weights: {
-              Aspeto: "10%",
-              "Fim de boca": "15%",
-              Cor: "15%",
-              Cheiro: "10%",
-              Textura: "10%",
-              Sabor: "40%",
-            },
+            weights: Object.fromEntries(fields.map(field => [field.label, `${field.weight}%`])),
+            criteria: fields.map(field => ({ id: field.key, label: field.label, weight: field.weight, score: item.scores[field.key] ?? 3 })),
+            conformityThreshold: 50,
             evidencePhotos: item.evidencePhotos,
           },
           createNonconformity: false,
@@ -4578,15 +4604,18 @@ function Sensory({ createEntry }: any) {
     toast.success(
       `${products.length} produto${products.length === 1 ? "" : "s"} sensorial${products.length === 1 ? "" : "s"} registado${products.length === 1 ? "" : "s"}.`
     );
-    setProducts([newSensoryProduct()]);
+    setProducts([newSensoryProduct(fields.map(field => field.key))]);
   }
   return (
     <>
       <ModuleHeader
         label="Controlo sensorial de produto acabado"
-        description="Avalie um ou vários produtos acabados com os seis parâmetros e pesos fixos definidos."
+        description="Avalie um ou vários produtos acabados com os critérios e pesos definidos para este plano."
         icon={FlaskConical}
       />
+      <ControlCatalogNotice catalog={catalog} />
+      {catalog.ready && !validWeights && <p role="alert" className="rounded-xl bg-amber-50 p-4 text-sm text-amber-900">A configuração de pesos deve totalizar 100% antes de registar.</p>}
+      {catalog.ready && <div className="space-y-2"><Label>Área de avaliação</Label><Select value={area} onValueChange={setArea}><SelectTrigger aria-label="Área de avaliação sensorial"><SelectValue placeholder="Selecione a área" /></SelectTrigger><SelectContent>{areaNames.map(name => <SelectItem key={name} value={name}>{name}</SelectItem>)}</SelectContent></Select></div>}
       <Card className="border border-violet-100 bg-violet-50/70 shadow-sm">
         <CardContent className="p-5">
           <p className="font-semibold text-violet-950">Produtos a verificar</p>
@@ -4615,7 +4644,7 @@ function Sensory({ createEntry }: any) {
                 type="button"
                 variant="outline"
                 onClick={() =>
-                  setProducts(items => [...items, newSensoryProduct()])
+                  setProducts(items => [...items, newSensoryProduct(fields.map(field => field.key))])
                 }
               >
                 <Plus className="mr-2 h-4 w-4" />
@@ -4744,7 +4773,7 @@ function Sensory({ createEntry }: any) {
                     </div>
                   </div>
                   <div className="grid gap-4 md:grid-cols-2">
-                    {SENSORY_FIELDS.map(field => (
+                    {fields.map(field => (
                       <Card
                         key={field.key}
                         className="border border-slate-100 shadow-none"
@@ -4753,11 +4782,11 @@ function Sensory({ createEntry }: any) {
                           <div>
                             <p className="font-medium">{field.label}</p>
                             <p className="font-mono-ui mt-1 text-xs text-teal-700">
-                              Peso fixo: {field.weight}
+                              Peso: {field.weight}%
                             </p>
                           </div>
                           <Select
-                            value={String(item.scores[field.key])}
+                            value={String(item.scores[field.key] ?? 3)}
                             onValueChange={value =>
                               updateProduct(index, current => ({
                                 ...current,
@@ -4844,7 +4873,7 @@ function Sensory({ createEntry }: any) {
               ? "destructive"
               : "default"
           }
-          disabled={createEntry.isPending}
+          disabled={!catalog.ready || !validWeights || !area || createEntry.isPending}
         >
           {createEntry.isPending
             ? "A registar…"
@@ -4898,13 +4927,14 @@ export function DispatchControl({
   retroactiveJustification?: string;
 } = {}) {
   const utils = trpc.useUtils();
+  const catalog = useControlCatalog("dispatch_control", plannedTaskId, true);
   const { canManage } = useQualityAccess();
   const dispatchOrders = trpc.quality.listDispatchOrders.useQuery({
     operationalDate: operationalDateKey,
   });
   const [dispatchOrderId, setDispatchOrderId] = useState<number | undefined>();
   const [selectedDispatchOrder, setSelectedDispatchOrder] = useState<number | null>(null);
-  const [profile, setProfile] = useState<"ambiente" | "congelado">("ambiente");
+  const [profile, setProfile] = useState<string>("ambiente");
   const [orderNumber, setOrderNumber] = useState("");
   const [customer, setCustomer] = useState("");
   const [deliveryNote, setDeliveryNote] = useState("");
@@ -4924,10 +4954,11 @@ export function DispatchControl({
     newDispatchProduct(),
   ]);
   const [openProduct, setOpenProduct] = useState<number | null>(0);
-  const profileDefinition =
-    DISPATCH_CONTROL_CATALOG.profiles.find(item => item.id === profile) ??
-    DISPATCH_CONTROL_CATALOG.profiles[0];
-  const limit = profileDefinition.productTemperatureLimit;
+  const profileDefinition = catalog.points.find(item => item.id === profile);
+  const limit = profileDefinition?.limit;
+  const vehicleLimit = profileDefinition?.vehicleLimit ?? limit;
+  const validProfile = Boolean(profileDefinition && typeof limit === "number" && Number.isFinite(limit) && typeof vehicleLimit === "number" && Number.isFinite(vehicleLimit));
+  useEffect(() => { setProfile(current => catalog.points.some(point => point.id === current) ? current : catalog.points[0]?.id ?? ""); }, [catalog.points]);
   const updateProduct = (
     index: number,
     updater: (item: DispatchProductCheck) => DispatchProductCheck
@@ -4965,7 +4996,7 @@ export function DispatchControl({
       dispatched === item.orderedQuantity &&
       item.productLabelResult === "C" &&
       item.boxLabelResult === "C" &&
-      Number(item.productTemperature) <= limit
+      typeof limit === "number" && Number(item.productTemperature) <= limit
         ? ("C" as const)
         : ("NC" as const);
     return { dispatched, complete, result, unverified: false };
@@ -4974,7 +5005,7 @@ export function DispatchControl({
     productChecks.length > 0 &&
     productChecks.every(item => productStatus(item).complete);
   const vehicleResult =
-    vehicleTemperature !== "" && Number(vehicleTemperature) <= limit
+    vehicleTemperature !== "" && typeof vehicleLimit === "number" && Number(vehicleTemperature) <= vehicleLimit
       ? "C"
       : "NC";
   const globalResult =
@@ -5043,6 +5074,8 @@ export function DispatchControl({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (!catalog.requireReady()) return;
+    if (!validProfile) return toast.error("Selecione um perfil com limites configurados antes de registar.");
     const incompleteProduct = productChecks.find(
       item => !productStatus(item).complete
     );
@@ -5167,6 +5200,7 @@ export function DispatchControl({
         icon={Truck}
         commonToAllOperations
       />
+      <ControlCatalogNotice catalog={catalog} />
       <form className="space-y-5" onSubmit={submit}>
         <Card className="border border-indigo-100 bg-indigo-50/60 shadow-sm">
           <CardContent className="space-y-3 p-5">
@@ -5284,7 +5318,7 @@ export function DispatchControl({
                     <Button
                       type="button"
                       size="sm"
-                      disabled={savePreloadedOrder.isPending}
+                      disabled={!catalog.ready || !validProfile || savePreloadedOrder.isPending}
                       onClick={() =>
                         savePreloadedOrder.mutate({
                           operationalDate: operationalDateKey,
@@ -5346,14 +5380,14 @@ export function DispatchControl({
               <Select
                 value={profile}
                 onValueChange={value =>
-                  setProfile(value as "ambiente" | "congelado")
+                  setProfile(value)
                 }
               >
                 <SelectTrigger className="w-full md:w-80">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {DISPATCH_CONTROL_CATALOG.profiles.map(item => (
+                  {catalog.points.map(item => (
                     <SelectItem key={item.id} value={item.id}>
                       {item.label}
                     </SelectItem>
@@ -5708,7 +5742,7 @@ export function DispatchControl({
                   <Label>Temp. do carro (°C)</Label>
                   <ContextualHelpIcon label="Ajuda sobre a temperatura do carro">
                     A temperatura do compartimento de transporte deve ser igual
-                    ou inferior a {limit} °C.
+                    ou inferior a {vehicleLimit} °C.
                   </ContextualHelpIcon>
                 </div>
                 <Input
@@ -5717,7 +5751,7 @@ export function DispatchControl({
                   step="0.1"
                   value={vehicleTemperature}
                   onChange={event => setVehicleTemperature(event.target.value)}
-                  placeholder={`Máximo ${limit} °C`}
+                  placeholder={`Máximo ${vehicleLimit} °C`}
                 />
               </div>
               <div
@@ -5765,7 +5799,7 @@ export function DispatchControl({
               size="lg"
               variant={globalResult === "NC" ? "destructive" : "default"}
               disabled={
-                register.isPending ||
+                !catalog.ready || !validProfile || register.isPending ||
                 !allProductsComplete ||
                 vehicleTemperature === ""
               }
@@ -5785,7 +5819,14 @@ export function DispatchControl({
   );
 }
 
-export function ShelfLife({ createEntry }: any) {
+export function ShelfLife({ createEntry, plannedTaskId }: any) {
+  const { factoryId } = useControlFactory();
+  const catalog = useControlCatalog("shelf_life", plannedTaskId);
+  const [pointId, setPointId] = useState("");
+  const [area, setArea] = useState("");
+  const point = catalog.points.find(point => point.id === pointId);
+  useEffect(() => { setPointId(current => catalog.points.some(point => point.id === current) ? current : catalog.points[0]?.id ?? ""); }, [catalog.points]);
+  useEffect(() => { setArea(current => point?.areas.includes(current) ? current : point?.areas[0] ?? ""); }, [point]);
   const [result, setResult] = useState<"" | "C" | "NC">("");
   const [registeredEvaluations, setRegisteredEvaluations] = useState(0);
   const [product, setProduct] = useState("");
@@ -5798,6 +5839,7 @@ export function ShelfLife({ createEntry }: any) {
   const isNcComplete = Boolean(
     product.trim() && lot.trim() && validity && reason.trim()
   );
+  useEffect(() => { resetEvaluation(); setRegisteredEvaluations(0); }, [factoryId, plannedTaskId]);
   const resetEvaluation = () => {
     setResult("");
     setProduct("");
@@ -5809,6 +5851,8 @@ export function ShelfLife({ createEntry }: any) {
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (!catalog.requireReady()) return;
+    if (!point || !area || !point.areas.includes(area)) return toast.error("Selecione o ponto e a área desta avaliação.");
     if (!result)
       return toast.error("Escolha explicitamente C ou NC antes de registar.");
     if (result === "NC" && !isNcComplete)
@@ -5822,10 +5866,14 @@ export function ShelfLife({ createEntry }: any) {
           result === "NC"
             ? `Incidência shelf-life — ${product}`
             : "Shelf-life — Conforme",
-        area: "Shelf-life",
+        area,
+        plannedTaskId,
         result: result as "C" | "NC",
         notes: result === "NC" ? reason : undefined,
         payload: {
+          catalogPointId: point.id,
+          shelfLifePointId: point.id,
+          shelfLifePointLabel: point.label,
           observationResult: result,
           product: result === "NC" ? product : null,
           lot: result === "NC" ? lot : null,
@@ -5854,6 +5902,7 @@ export function ShelfLife({ createEntry }: any) {
         description="Registe a verificação diária como C ou NC. Os dados de rastreabilidade surgem apenas quando existe uma incidência."
         icon={PackageSearch}
       />
+      <ControlCatalogNotice catalog={catalog} />
       <form onSubmit={submit} className="space-y-5">
         <Card className="border-0 panel-shadow">
           <CardContent className="space-y-5 p-6">
@@ -5871,6 +5920,10 @@ export function ShelfLife({ createEntry }: any) {
                   {registeredEvaluations} avaliação{registeredEvaluations === 1 ? "" : "ões"} registada{registeredEvaluations === 1 ? "" : "s"} nesta sessão. Cada avaliação é validada individualmente.
                 </p>
               ) : null}
+            </div>
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="space-y-2"><Label>Ponto de acompanhamento</Label><Select value={pointId} onValueChange={setPointId}><SelectTrigger aria-label="Ponto Shelf-life"><SelectValue placeholder="Selecione o ponto" /></SelectTrigger><SelectContent>{catalog.points.map(item => <SelectItem key={item.id} value={item.id}>{item.label}</SelectItem>)}</SelectContent></Select></div>
+              <div className="space-y-2"><Label>Área / local</Label><Select value={area} onValueChange={setArea}><SelectTrigger aria-label="Área Shelf-life"><SelectValue placeholder="Selecione a área" /></SelectTrigger><SelectContent>{point?.areas.map(name => <SelectItem key={name} value={name}>{name}</SelectItem>)}</SelectContent></Select></div>
             </div>
             <div className="space-y-2">
               <div className="flex items-center gap-1.5">
@@ -5954,7 +6007,7 @@ export function ShelfLife({ createEntry }: any) {
               className="w-full"
               variant={result === "NC" ? "destructive" : "default"}
               disabled={
-                createEntry.isPending ||
+                !catalog.ready || !point || !area || createEntry.isPending ||
                 !result ||
                 (result === "NC" && !isNcComplete)
               }
@@ -5989,7 +6042,8 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     enabled: Boolean(factoryId),
   });
   const taskId = progress.data?.taskId ?? null;
-  const scope = JSON.stringify([factoryId, plannedTaskId ?? null, taskId]);
+  const catalog = useControlCatalog("weekly_checklist", plannedTaskId ?? taskId ?? undefined);
+  const scope = JSON.stringify([factoryId, plannedTaskId ?? null, taskId, catalog.query.data?.revision ?? null]);
   const slotKey = (itemId: string, itemArea: string) =>
     JSON.stringify(["weekly", itemId, itemArea]);
   type SavedPoint = {
@@ -6039,10 +6093,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     });
     return points;
   }, [localSaved, progress.data?.completed, expectedSlots]);
-  const items = useMemo(
-    () => (factoryId ? weeklyChecklistItemsForFactory(Number(factoryId)) : []),
-    [factoryId]
-  );
+  const items = factoryId ? catalog.points : [];
   // The task snapshot is authoritative; black/non-applicable cells in the
   // catalogue and slots outside that snapshot are never rendered/submitted.
   const areas = useMemo(
@@ -6074,12 +6125,8 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     [area, items, expectedSlots]
   );
   const areaProgressByName = useMemo(() => new Map(
-    weeklyChecklistAreaProgress(Number(factoryId), expectedSlots, saved.keys()).map(status => [status.area, status])
-  ), [factoryId, expectedSlots, saved]);
-  const selectedFactoryAreaCounts = useMemo(() => {
-    const completed = Array.from(areaProgressByName.values()).filter(status => status.done).length;
-    return { total: areaProgressByName.size, completed, pending: areaProgressByName.size - completed };
-  }, [areaProgressByName]);
+    weeklyChecklistAreaProgress(Number(factoryId), expectedSlots, saved.keys(), items).map(status => [status.area, status])
+  ), [factoryId, expectedSlots, saved, items]);
   // Reorder only the displayed options, preserving catalogue order within each
   // group and the current selection, including after a successful area save.
   const orderedAreas = useMemo(() => [
@@ -6128,6 +6175,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     event.preventDefault();
     // A synchronous latch also blocks two submits within the same React tick.
     if (savingRef.current || createEntry.isPending) return;
+    if (!catalog.requireReady()) return;
     if (!factoryId) return toast.error("Selecione a fábrica.");
     if (!taskId || !progress.data || progress.isLoading || progress.error || needsRefresh)
       return toast.error("Atualize o progresso da tarefa antes de guardar.");
@@ -6211,11 +6259,12 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
         icon={ClipboardCheck}
         hideProgress
       />
+      <ControlCatalogNotice catalog={catalog} />
       <Card className="border-0 panel-shadow">
         <CardContent className="space-y-4 p-4 sm:p-5" aria-live="polite">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Áreas por fábrica</h2>
-            <p className="mt-1 text-xs text-muted-foreground">Data do controlo: {(progressState.operationalDate ?? dateFromOperationalDateKey(operationalDateScope.dateKey)).toLocaleDateString("pt-PT", { timeZone: "Europe/Lisbon" })}. Contam apenas os pontos guardados, não os rascunhos.</p>
+            <h2 className="text-base font-semibold text-slate-900">Preenchimento por fábrica</h2>
+            <p className="mt-1 text-xs text-muted-foreground">Data do controlo: {(progressState.operationalDate ?? dateFromOperationalDateKey(operationalDateScope.dateKey)).toLocaleDateString("pt-PT", { timeZone: "Europe/Lisbon" })}. Contam apenas as verificações guardadas, não os rascunhos.</p>
           </div>
           <div className="grid gap-3 sm:grid-cols-3">
             {factories.filter(factory => [1, 2, 3].includes(factory.id)).map(factory => {
@@ -6223,37 +6272,20 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
               const factoryProgress = progressState.byFactory.weekly_checklist?.find(item => item.factoryId === factory.id);
               const isLoading = selected ? progress.isLoading : progressState.isLoading;
               const isError = selected ? Boolean(progress.error) : Boolean(progressState.isError);
-              const counts = selected && progress.data
-                ? taskId ? selectedFactoryAreaCounts : { total: 0, completed: 0, pending: 0 }
-                : factoryProgress?.weeklyAreaCounts;
-              return (
-                <article key={factory.id} role="group" aria-label={`Resumo de áreas da ${factory.name}`}
-                  className={`min-w-0 rounded-xl border p-3 ${selected ? "border-teal-300 bg-teal-50/30" : "border-slate-200 bg-white"}`}>
-                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-sm font-semibold text-slate-900">{factory.name}</h3>
-                    {selected && <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-800">Selecionada</span>}
-                  </div>
-                  {isLoading ? <p className="text-sm text-muted-foreground">A carregar áreas…</p>
-                    : isError ? <p className="text-sm text-red-800">Não foi possível carregar o progresso.</p>
-                    : !counts ? <p className="text-sm text-muted-foreground">Progresso indisponível.</p>
-                    : <>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="rounded-lg bg-amber-50 px-3 py-2 text-amber-900">
-                          <p className="text-xs font-medium">Pendentes</p>
-                          <p data-testid={`weekly-pending-areas-${factory.id}`} className="font-mono-ui text-2xl font-semibold">{counts.pending}</p>
-                        </div>
-                        <div className="rounded-lg bg-emerald-50 px-3 py-2 text-emerald-900">
-                          <p className="text-xs font-medium">Concluídas</p>
-                          <p data-testid={`weekly-completed-areas-${factory.id}`} className="font-mono-ui text-2xl font-semibold">{counts.completed}</p>
-                        </div>
-                      </div>
-                      <p className="mt-2 text-xs text-muted-foreground">{counts.total ? `${counts.total} áreas no plano` : "Sem plano semanal nesta data"}</p>
-                    </>}
-                </article>
-              );
+              const total = selected && progress.data ? taskId ? progress.data.expected : 0 : factoryProgress?.expected;
+              const done = selected && progress.data ? taskId ? completedTotal : 0 : factoryProgress?.completed;
+              const percentage = total && done !== undefined ? Math.round(Math.min(done, total) / total * 100) : 0;
+              return <article key={factory.id} role="group" aria-label={`Preenchimento da ${factory.name}`}
+                className="min-w-0 rounded-xl border border-slate-200 bg-white p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <h3 className="text-sm font-medium text-slate-900">{factory.name}</h3>
+                  <span className="font-mono-ui text-sm font-semibold text-teal-700">{isLoading ? "…" : isError || total === undefined ? "—" : `${percentage}%`}</span>
+                </div>
+                <Progress value={isLoading || isError ? 0 : percentage} className="mt-3 h-2 [&_[data-slot=progress-indicator]]:bg-blue-600" />
+                <p className="mt-2 text-xs text-slate-600">{isLoading ? "A carregar verificações…" : isError ? "Não foi possível carregar o progresso." : total === undefined || done === undefined ? "Progresso indisponível." : total ? `${Math.min(done, total)} de ${total} verificações concluídas` : "Sem plano semanal nesta data"}</p>
+              </article>;
             })}
           </div>
-          <p className="text-xs text-muted-foreground">Uma área concluída tem todos os seus pontos guardados com C, NC ou N/A; não significa ausência de NC.</p>
         </CardContent>
       </Card>
       <form onSubmit={submit} className="space-y-5">
@@ -6372,7 +6404,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
                         <p className="whitespace-pre-wrap text-sm text-slate-600">Observações: {registered.notes || "Sem observações."}</p>
                       </div>
                     ) : (
-                      <fieldset disabled={locked || Boolean(progress.error) || needsRefresh || !taskId} className="space-y-4">
+                      <fieldset disabled={locked || !catalog.ready || Boolean(progress.error) || needsRefresh || !taskId} className="space-y-4">
                         <ResultPicker value={result} onChange={value => updateDraft(key, { result: value })} />
                         <div className="space-y-2">
                           <Label htmlFor={`weekly-notes-${item.id}`}>Observações {result === "NC" ? "(obrigatórias)" : ""}</Label>
@@ -6388,7 +6420,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
             })}
           </div>
         ))}
-        {grouped.length > 0 && <Button className="w-full" size="lg" disabled={locked || !taskId || progress.isLoading || Boolean(progress.error) || needsRefresh || !remaining.length || remaining.some(item => !results[slotKey(item.id, area)] || (results[slotKey(item.id, area)] === "NC" && !notes[slotKey(item.id, area)]?.trim()))}>
+        {grouped.length > 0 && <Button className="w-full" size="lg" disabled={locked || !catalog.ready || !taskId || progress.isLoading || Boolean(progress.error) || needsRefresh || !remaining.length || remaining.some(item => !results[slotKey(item.id, area)] || (results[slotKey(item.id, area)] === "NC" && !notes[slotKey(item.id, area)]?.trim()))}>
           {saving ? "A guardar área…" : !remaining.length ? "Área já guardada" : "Guardar área"}
         </Button>}
       </form>
@@ -6723,10 +6755,20 @@ function MonthlyChecklistLegacy({ createEntry }: any) {
   );
 }
 
-function MonthlyChecklistV2({ createEntry }: any) {
+function currentTaskDate(value: Date | string) {
+  return currentLisbonDateKey(new Date(value));
+}
+function currentTaskMonth(value: Date | string) { return currentTaskDate(value).slice(0, 7); }
+
+export function MonthlyChecklistV2({ createEntry, plannedTaskId, referenceDate, pendingTasks = [], pendingTasksLoading = false, registrationAllowed = true, authorizationLoading = false, authorizationReason }: any) {
   const { factories, factoryId, setFactoryId } = useControlFactory();
   const { canManage } = useQualityAccess();
   const { dateKey } = useControlOperationalDate();
+  const pendingCycles = (pendingTasks as PendingControlTask[]).filter(task => !task.isFollowUp);
+  const selectedCycle = pendingCycles.find(task => task.id === plannedTaskId)
+    ?? pendingCycles.find(task => String(task.factoryId) === factoryId && currentTaskMonth(task.dueAt) === currentTaskMonth(dateFromOperationalDateKey(dateKey)));
+  const snapshotTaskId = plannedTaskId ?? selectedCycle?.id;
+  const catalog = useControlCatalog("monthly_checklist", snapshotTaskId);
   const monthlyProgressInput = useMemo(
     () => ({ date: dateFromOperationalDateKey(dateKey) }),
     [dateKey]
@@ -6738,6 +6780,12 @@ function MonthlyChecklistV2({ createEntry }: any) {
     factoryId ? { factoryId: Number(factoryId) } : undefined
   );
   const checklistAreas = trpc.quality.listChecklistAreas.useQuery();
+  // The operating list comes from the snapshot. Native CRUD below keeps using
+  // current database items/areas and never edits a historical snapshot.
+  const operationalItems = useMemo(() => factoryId ? catalog.points.map(point => ({
+    id: Number(point.id), catalogPointId: point.id, label: point.label,
+    area: point.areas[0] ?? point.section, areaNames: point.areas,
+  })).filter(point => Number.isInteger(point.id) && point.id > 0) : [], [factoryId, catalog.points]);
   const monthlyProgress = trpc.quality.monthlyChecklistProgress.useQuery(monthlyProgressInput);
   const selectedFactoryProgress = monthlyProgress.data?.find(
     item => item.factoryId === Number(factoryId)
@@ -6763,6 +6811,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
 
   const refresh = () => {
     items.refetch();
+    catalog.query.refetch();
     checklistAreas.refetch();
     monthlyProgress.refetch();
     utils.quality.listChecklistItems.invalidate();
@@ -6823,7 +6872,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
     )
       setFactoryId(String(monthlyFactories[0].id));
   }, [factoryId, monthlyFactories, setFactoryId]);
-  const areas = useMemo(() => {
+  const managementAreas = useMemo(() => {
     const names = new Set((checklistAreas.data ?? []).map(item => item.name));
     (items.data ?? []).forEach(item =>
       (item.areaNames ?? [item.area]).forEach(name => names.add(name))
@@ -6833,10 +6882,12 @@ function MonthlyChecklistV2({ createEntry }: any) {
       left.localeCompare(right, "pt-PT")
     );
   }, [checklistAreas.data, items.data]);
+  const areas = useMemo(() => Array.from(new Set(operationalItems.flatMap(item => item.areaNames))), [operationalItems]);
+  useEffect(() => { setResults({}); setNotes({}); setEvidenceByItem({}); }, [factoryId, plannedTaskId]);
   useEffect(() => {
     if (areas.length && !areas.includes(area)) setArea(areas[0]);
   }, [area, areas]);
-  const grouped = (items.data ?? []).filter(item =>
+  const grouped = operationalItems.filter(item =>
     (item.areaNames ?? [item.area]).includes(area)
   );
   const applicable = grouped.filter(
@@ -6853,7 +6904,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
   const openCreate = () => {
     setManageOpen(false);
     setEditingItem(null);
-    setPointAreas(areas[0] ? [areas[0]] : []);
+    setPointAreas(managementAreas[0] ? [managementAreas[0]] : []);
     setPointLabel("");
     setPointFactoryIds(factoryId ? [Number(factoryId)] : []);
     setEditorOpen(true);
@@ -6880,9 +6931,9 @@ function MonthlyChecklistV2({ createEntry }: any) {
     );
   const toggleAllPointAreas = () =>
     setPointAreas(current =>
-      areas.length > 0 && areas.every(name => current.includes(name))
+      managementAreas.length > 0 && managementAreas.every(name => current.includes(name))
         ? []
-        : [...areas]
+        : [...managementAreas]
     );
   const savePoint = () => {
     if (!pointAreas.length || !pointLabel.trim() || !pointFactoryIds.length)
@@ -6916,6 +6967,9 @@ function MonthlyChecklistV2({ createEntry }: any) {
   };
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!registrationAllowed || authorizationLoading) return toast.error(authorizationReason ?? "A autorização do ciclo mensal ainda não foi confirmada.");
+    if (!catalog.requireReady()) return;
+    if (!grouped.length) return;
     if (grouped.some(item => !results[item.id]))
       return toast.error(
         "Escolha explicitamente C, NC ou N/A em todos os pontos antes de concluir."
@@ -6929,12 +6983,15 @@ function MonthlyChecklistV2({ createEntry }: any) {
         const result = results[item.id] as Result;
         return createEntry.mutateAsync({
           module: "monthly_checklist",
-          title: item.label,
+          plannedTaskId: snapshotTaskId,
+          title: item.label.slice(0, 180),
           area,
           result,
           notes: notes[item.id] || undefined,
           payload: {
             checklistItemId: item.id,
+            catalogPointId: item.catalogPointId,
+            checklistItemLabel: item.label,
             evidencePhotos: evidenceByItem[item.id] ?? [],
           },
           createNonconformity: false,
@@ -7001,7 +7058,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
                       {factory.name}
                     </p>
                     <span className="font-mono-ui text-sm text-teal-300">
-                      {progress?.percentage ?? 0}%
+                      {monthlyProgress.isLoading ? "…" : monthlyProgress.isError ? "—" : `${progress?.percentage ?? 0}%`}
                     </span>
                   </div>
                   <Progress
@@ -7009,8 +7066,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
                     className="mt-3 h-2"
                   />
                   <p className="mt-2 text-xs text-slate-300">
-                    {progress?.completed ?? 0} de {progress?.total ?? 0} pontos registados
-                    {" · "}{progress?.completedAreas ?? 0} de {progress?.totalAreas ?? 0} Áreas/Zonas concluídas
+                    {monthlyProgress.isLoading ? "A carregar o ciclo mensal…" : monthlyProgress.isError ? "Não foi possível carregar o progresso mensal." : progress?.total ? `${progress.completed} de ${progress.total} verificações concluídas · ${progress.completedAreas ?? 0} de ${progress.totalAreas ?? 0} Áreas/Zonas concluídas` : "Sem pontos previstos neste ciclo mensal"}
                   </p>
                 </div>
               );
@@ -7055,6 +7111,11 @@ function MonthlyChecklistV2({ createEntry }: any) {
           </div>
         </div>
       </ModuleHeader>
+      <ControlCatalogNotice catalog={catalog} />
+      {referenceDate || selectedCycle ? <Card className="border-teal-100 bg-teal-50/60"><CardContent className="p-4 text-sm text-teal-900"><p className="font-semibold">Ciclo mensal publicado</p><p className="mt-1">Plano original de {new Date(referenceDate ?? selectedCycle!.dueAt).toLocaleDateString("pt-PT")}. As verificações mantêm a associação a este plano, mesmo quando retoma o preenchimento noutro dia do mesmo mês.</p></CardContent></Card> : null}
+      <ControlScheduleSummary module="monthly_checklist" operationalDate={dateFromOperationalDateKey(dateKey)} isPreviousPending={Boolean(selectedCycle)} isFuturePlanned={false} pendingTasks={pendingCycles} isLoading={pendingTasksLoading} />
+      {!registrationAllowed && <div role={authorizationLoading ? "status" : "alert"} className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"><p>{authorizationLoading ? "A confirmar a autorização do ciclo mensal…" : authorizationReason ?? "Não existe um ciclo mensal autorizado para preenchimento."}</p>{selectedCycle && <Link href={`/controlos/monthly_checklist?factoryId=${selectedCycle.factoryId}&plannedTaskId=${selectedCycle.id}&plannedDate=${currentTaskDate(selectedCycle.dueAt)}`}><Button type="button" variant="outline" className="mt-3">Retomar ciclo mensal publicado</Button></Link>}</div>}
+      <fieldset disabled={!registrationAllowed || authorizationLoading} className="min-w-0">
       <form onSubmit={submit} className="space-y-5">
         <Card className="border-0 panel-shadow">
           <CardContent className="flex flex-col gap-4 p-5 md:flex-row md:items-center md:justify-between">
@@ -7089,6 +7150,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
         </Card>
         {grouped.map((item, index) => {
           const result = results[item.id] ?? "";
+          const currentItem = items.data?.find(current => current.id === item.id);
           return (
             <Card key={item.id} className="border-0 panel-shadow">
               <CardContent className="space-y-4 p-5">
@@ -7099,14 +7161,14 @@ function MonthlyChecklistV2({ createEntry }: any) {
                     </span>
                     <p className="font-medium">{item.label}</p>
                   </div>
-                  {canManage && (
+                  {canManage && currentItem && (
                     <div className="flex gap-1">
                       <Button
                         type="button"
                         size="icon"
                         variant="ghost"
                         className="text-slate-500 hover:text-teal-700"
-                        onClick={() => openEdit(item)}
+                        onClick={() => openEdit(currentItem)}
                       >
                         <Pencil className="h-4 w-4" />
                       </Button>
@@ -7156,13 +7218,14 @@ function MonthlyChecklistV2({ createEntry }: any) {
             className="w-full"
             size="lg"
             disabled={
-              createEntry.isPending || grouped.some(item => !results[item.id])
+              !catalog.ready || createEntry.isPending || grouped.some(item => !results[item.id])
             }
           >
             Concluir Controlo Mensal
           </Button>
         )}
       </form>
+      </fieldset>
       <Dialog open={manageOpen} onOpenChange={setManageOpen}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl">
           <DialogHeader>
@@ -7344,15 +7407,15 @@ function MonthlyChecklistV2({ createEntry }: any) {
                   size="sm"
                   variant="outline"
                   onClick={toggleAllPointAreas}
-                  disabled={!areas.length}
+                  disabled={!managementAreas.length}
                 >
-                  {areas.length > 0 && areas.every(name => pointAreas.includes(name))
+                  {managementAreas.length > 0 && managementAreas.every(name => pointAreas.includes(name))
                     ? "Limpar seleção"
                     : "Todas as Áreas/Zonas"}
                 </Button>
               </div>
               <div className="grid gap-2 sm:grid-cols-2">
-                {areas.map(item => (
+                {managementAreas.map(item => (
                   <Button
                     key={item}
                     type="button"
@@ -7365,7 +7428,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
                   </Button>
                 ))}
               </div>
-              {!areas.length && (
+              {!managementAreas.length && (
                 <p className="text-sm text-muted-foreground">
                   Crie primeiro uma Área/Zona no painel de gestão.
                 </p>
@@ -7412,34 +7475,6 @@ function MonthlyChecklistV2({ createEntry }: any) {
   );
 }
 
-const ALLERGEN_ANALYSIS_CATEGORIES = [
-  {
-    label: "Glúten",
-    tests: [
-      "Análise ao glúten superfícies",
-      "Glúten fardamento",
-      "Teste rápido ao glúten Matérias-primas",
-      "Teste rápido glúten Produto acabado",
-      "Teste Elisa glúten MP",
-      "Teste Elisa Glúten Produto acabado",
-    ],
-  },
-  { label: "Soja", tests: ["Teste rápido soja"] },
-  { label: "Leite", tests: ["Teste rápido leite"] },
-  { label: "Ovo", tests: ["Teste rápido ovo"] },
-  { label: "Mostarda", tests: ["Teste rápido mostarda"] },
-  { label: "Sésamo", tests: ["Teste rápido sementes de sésamo"] },
-  {
-    label: "Frutos de Casca Rija",
-    tests: [
-      "Teste rápido nozes",
-      "Teste rápido amêndoas",
-      "Teste rápido avelãs",
-    ],
-  },
-  { label: "Tremoço", tests: ["Teste Elisa Tremoço"] },
-] as const;
-
 type AnalysisResult = "negative" | "positive" | "conform" | "nonconform";
 const ANALYSIS_RESULTS: Array<{
   value: AnalysisResult;
@@ -7452,7 +7487,16 @@ const ANALYSIS_RESULTS: Array<{
   { value: "nonconform", label: "Não Conforme", controlResult: "NC" },
 ];
 
-export function InternalAnalysis({ createEntry }: any) {
+export function InternalAnalysis({ createEntry, plannedTaskId }: any) {
+  const catalog = useControlCatalog("internal_analysis", plannedTaskId, true);
+  const categories = useMemo(() => {
+    const grouped = new Map<string, typeof catalog.points>();
+    catalog.points.forEach(point => {
+      const category = point.section || point.areas[0] || "Análises internas";
+      grouped.set(category, [...(grouped.get(category) ?? []), point]);
+    });
+    return Array.from(grouped, ([label, tests]) => ({ label, tests }));
+  }, [catalog.points]);
   const { activeProfile } = useQualityAccess();
   const [tests, setTests] = useState<string[]>([]);
   const [samples, setSamples] = useState<
@@ -7476,21 +7520,13 @@ export function InternalAnalysis({ createEntry }: any) {
   const uploadPhoto = trpc.quality.uploadInternalAnalysisPhoto.useMutation({
     onError: error => toast.error(error.message),
   });
-  const selectedAnalyses = tests.reduce<
-    Array<{ test: string; category: string }>
-  >((selected, test) => {
-    const category = ALLERGEN_ANALYSIS_CATEGORIES.find(item =>
-      item.tests.some(analysis => analysis === test)
-    );
-    if (category) selected.push({ test, category: String(category.label) });
-    return selected;
-  }, []);
-  const selectedCategories = Array.from(
-    new Set(selectedAnalyses.map(item => item.category))
-  );
-  const isElisa = selectedAnalyses.some(item =>
-    item.test.toLocaleLowerCase("pt-PT").includes("elisa")
-  );
+  const selectedAnalyses = tests.flatMap(id => {
+    const point = catalog.points.find(point => point.id === id);
+    return point ? [{ id: point.id, test: point.label, category: point.section || point.areas[0] || "Análises internas", method: point.method ?? "rapid" }] : [];
+  });
+  const selectedCategories = Array.from(new Set(selectedAnalyses.map(item => item.category)));
+  const isElisa = selectedAnalyses.some(item => item.method === "elisa");
+  useEffect(() => { setTests([]); }, [plannedTaskId]);
   const selectTest = (test: string) =>
     setTests(current =>
       current.includes(test)
@@ -7548,6 +7584,7 @@ export function InternalAnalysis({ createEntry }: any) {
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (!catalog.requireReady()) return;
     if (!selectedAnalyses.length)
       return toast.error("Selecione pelo menos uma análise de alergénio.");
     if (!activeProfile)
@@ -7592,14 +7629,17 @@ export function InternalAnalysis({ createEntry }: any) {
     createEntry.mutate(
       {
         module: "internal_analysis",
-        title,
+        plannedTaskId,
+        title: title.slice(0, 180),
         area: selectedCategories.join(", "),
         result,
         notes,
         payload: {
           category: selectedCategories.join(", "),
           test: selectedAnalyses[0]?.test ?? null,
-          tests,
+          testId: selectedAnalyses[0]?.id ?? null,
+          tests: selectedAnalyses.map(item => item.test),
+          testIds: selectedAnalyses.map(item => item.id),
           analyses: selectedAnalyses,
           analyst: activeProfile.name,
           analystProfileId: activeProfile.id,
@@ -7631,6 +7671,7 @@ export function InternalAnalysis({ createEntry }: any) {
         icon={Microscope}
         commonToAllOperations
       />
+      <ControlCatalogNotice catalog={catalog} />
       <form onSubmit={submit} className="space-y-5">
         <Card className="border-0 panel-shadow">
           <CardHeader>
@@ -7644,7 +7685,7 @@ export function InternalAnalysis({ createEntry }: any) {
             <div className="space-y-3">
               <Label>Categoria e análise</Label>
               <div className="space-y-3 rounded-xl border border-slate-100 bg-slate-50/60 p-4">
-                {ALLERGEN_ANALYSIS_CATEGORIES.map(category => (
+                {categories.map(category => (
                   <div key={category.label}>
                     <p className="mb-2 text-xs font-semibold uppercase tracking-[0.12em] text-slate-500">
                       {category.label}
@@ -7652,13 +7693,13 @@ export function InternalAnalysis({ createEntry }: any) {
                     <div className="flex flex-wrap gap-2">
                       {category.tests.map(test => (
                         <Button
-                          key={test}
+                          key={test.id}
                           type="button"
                           size="sm"
-                          variant={tests.includes(test) ? "default" : "outline"}
-                          onClick={() => selectTest(test)}
+                          variant={tests.includes(test.id) ? "default" : "outline"}
+                          onClick={() => selectTest(test.id)}
                         >
-                          {test}
+                          {test.label}
                         </Button>
                       ))}
                     </div>
@@ -7667,7 +7708,7 @@ export function InternalAnalysis({ createEntry }: any) {
               </div>
               <p className="text-xs text-muted-foreground">
                 {tests.length
-                  ? `${tests.length} análise(s) selecionada(s): ${tests.join(", ")}.`
+                  ? `${tests.length} análise(s) selecionada(s): ${selectedAnalyses.map(item => item.test).join(", ")}.`
                   : "Selecione uma análise para iniciar a respetiva validação."}
               </p>
             </div>
@@ -7886,7 +7927,7 @@ export function InternalAnalysis({ createEntry }: any) {
                   : "default"
               }
               disabled={
-                createEntry.isPending ||
+                !catalog.ready || createEntry.isPending ||
                 uploadPhoto.isPending ||
                 !tests.length ||
                 !activeProfile ||
@@ -7904,45 +7945,15 @@ export function InternalAnalysis({ createEntry }: any) {
   );
 }
 
-const TEMPERATURE_EQUIPMENT_BY_FACTORY: Record<
-  string,
-  Array<{ id: string; name: string; area: string; limit: number }>
-> = {
-  "1": [
-    {
-      id: "f1-freezer-1",
-      name: "Equipamento de congelação 1",
-      area: "Área da Qualidade",
-      limit: -18,
-    },
-    {
-      id: "f1-freezer-2",
-      name: "Equipamento de congelação 2",
-      area: "Área da Qualidade",
-      limit: -18,
-    },
-  ],
-  "2": [
-    {
-      id: "f2-cold-room",
-      name: "Câmara de Frio",
-      area: "Câmara de Frio",
-      limit: 10,
-    },
-    {
-      id: "f2-dispatch-freezer",
-      name: "Arca de Congelação expedição",
-      area: "Expedição",
-      limit: -18,
-    },
-  ],
-};
 const AUTOMATIC_TEMPERATURE_PLATFORM_URL =
   "https://s31-iot.tekonelectronics.com/Login?returnUrl=%2FDashboard";
 
-export function TemperatureControls({ createEntry }: any) {
+export function TemperatureControls({ createEntry, plannedTaskId }: any) {
   const { factoryId, factories } = useControlFactory();
-  const equipment = TEMPERATURE_EQUIPMENT_BY_FACTORY[factoryId] ?? [];
+  const catalog = useControlCatalog("temperature_controls", plannedTaskId);
+  const equipment = useMemo(() => factoryId ? catalog.points.map(point => ({
+    id: point.id, name: point.label, area: point.areas[0] ?? point.section, limit: point.limit,
+  })) : [], [factoryId, catalog.points]);
   const factory = factories.find((item: any) => String(item.id) === factoryId);
   const [readings, setReadings] = useState<
     Record<string, { temperature: string; notes: string }>
@@ -7953,10 +7964,6 @@ export function TemperatureControls({ createEntry }: any) {
   const [historyStartDate, setHistoryStartDate] = useState("");
   const [historyEndDate, setHistoryEndDate] = useState("");
   const [historyEquipmentId, setHistoryEquipmentId] = useState("");
-  const allEquipment = useMemo(
-    () => Object.values(TEMPERATURE_EQUIPMENT_BY_FACTORY).flat(),
-    []
-  );
   const historyInput = useMemo(
     () => ({
       startDate: historyStartDate
@@ -7970,17 +7977,25 @@ export function TemperatureControls({ createEntry }: any) {
     [historyEndDate, historyEquipmentId, historyStartDate]
   );
   const history = trpc.quality.temperatureHistory.useQuery(historyInput);
+  const allEquipment = useMemo(() => {
+    const entries = new Map<string, { id: string; name: string; area: string }>();
+    if (catalog.query.data) catalogPointsForFactory(catalog.query.data, 0, true).forEach(point => entries.set(point.id, { id: point.id, name: point.label, area: point.areas[0] ?? point.section }));
+    (history.data ?? []).forEach(item => {
+      if (!entries.has(item.equipmentId)) entries.set(item.equipmentId, { id: item.equipmentId, name: item.name, area: item.area });
+    });
+    return Array.from(entries.values());
+  }, [catalog.query.data, history.data]);
 
   useEffect(() => {
     setReadings(
       Object.fromEntries(
-        (TEMPERATURE_EQUIPMENT_BY_FACTORY[factoryId] ?? []).map(item => [
+        equipment.map(item => [
           item.id,
           { temperature: "", notes: "" },
         ])
       )
     );
-  }, [factoryId]);
+  }, [factoryId, equipment, plannedTaskId]);
   const updateReading = (
     id: string,
     field: "temperature" | "notes",
@@ -7996,11 +8011,13 @@ export function TemperatureControls({ createEntry }: any) {
     }));
 
   async function submitEquipment(
-    item: (typeof TEMPERATURE_EQUIPMENT_BY_FACTORY)[string][number]
+    item: (typeof equipment)[number]
   ) {
+    if (!catalog.requireReady()) return;
+    if (typeof item.limit !== "number" || !Number.isFinite(item.limit)) return toast.error("Configure um limite válido para este equipamento.");
     if (!factoryId || !factory || !equipment.length)
       return toast.error(
-        "Selecione a Fábrica 1 ou a Fábrica 2 para este controlo."
+        "Selecione uma fábrica com equipamentos configurados para este controlo."
       );
     const reading = readings[item.id];
     if (
@@ -8010,7 +8027,7 @@ export function TemperatureControls({ createEntry }: any) {
     )
       return toast.error("Indique a temperatura medida neste equipamento.");
     const temperature = Number(reading.temperature);
-    const result = temperature <= item.limit ? "C" : "NC";
+    const result = typeof item.limit === "number" && temperature <= item.limit ? "C" : "NC";
     const notes = reading.notes.trim() || null;
     if (result === "NC" && !notes)
       return toast.error(
@@ -8018,11 +8035,13 @@ export function TemperatureControls({ createEntry }: any) {
       );
     await createEntry.mutateAsync({
       module: "temperature_controls",
-      title: `Controlo de Temperatura — ${item.name}`,
+      plannedTaskId,
+      title: `Controlo de Temperatura — ${item.name}`.slice(0, 180),
       area: item.area,
       result,
       notes: notes ?? undefined,
       payload: {
+        catalogPointId: item.id,
         equipment: [
           {
             ...item,
@@ -8048,7 +8067,7 @@ export function TemperatureControls({ createEntry }: any) {
     return (
       readings[item.id]?.temperature !== "" &&
       Number.isFinite(value) &&
-      value > item.limit
+      typeof item.limit === "number" && value > item.limit
     );
   });
   return (
@@ -8058,6 +8077,7 @@ export function TemperatureControls({ createEntry }: any) {
         description="Registe temperaturas dos equipamentos críticos. É obrigatória uma verificação diária mínima por equipamento, podendo efetuar registos adicionais."
         icon={ThermometerSnowflake}
       />
+      <ControlCatalogNotice catalog={catalog} />
       <div className="space-y-5">
         <Card className="border-0 panel-shadow">
           <CardHeader>
@@ -8065,8 +8085,8 @@ export function TemperatureControls({ createEntry }: any) {
               <div>
                 <CardTitle>Verificação manual por equipamento</CardTitle>
                 <CardDescription>
-                  Os limites são validados automaticamente: congelação ≤ -18 ºC
-                  e câmara de frio ≤ 10 ºC. Registe cada equipamento de forma
+                  Os limites do plano publicado são validados automaticamente.
+                  Registe cada equipamento de forma
                   independente; pode acrescentar novas leituras ao longo do dia.
                 </CardDescription>
               </div>
@@ -8085,9 +8105,7 @@ export function TemperatureControls({ createEntry }: any) {
           <CardContent className="space-y-4">
             {!factoryId || !equipment.length ? (
               <div className="rounded-xl border border-dashed border-sky-200 bg-sky-50/60 p-5 text-sm text-sky-900">
-                Selecione a Fábrica 1 ou a Fábrica 2 no topo. Os restantes
-                equipamentos serão consultados na plataforma de verificação
-                automática.
+                {factoryId ? "Não existem equipamentos configurados para esta fábrica neste plano." : "Selecione uma fábrica no cabeçalho para carregar os equipamentos configurados."}
               </div>
             ) : (
               equipment.map(item => {
@@ -8102,7 +8120,7 @@ export function TemperatureControls({ createEntry }: any) {
                 const result =
                   temperature === null || !Number.isFinite(temperature)
                     ? null
-                    : temperature <= item.limit
+                    : typeof item.limit === "number" && temperature <= item.limit
                       ? "C"
                       : "NC";
                 return (
@@ -8116,7 +8134,7 @@ export function TemperatureControls({ createEntry }: any) {
                           {item.name}
                         </p>
                         <p className="mt-1 text-sm text-muted-foreground">
-                          {item.area} · Limite: ≤ {item.limit} ºC
+                          {item.area} · Limite: ≤ {item.limit ?? "por configurar"} ºC
                         </p>
                       </div>
                       {result && (
@@ -8167,7 +8185,7 @@ export function TemperatureControls({ createEntry }: any) {
                       type="button"
                       className="mt-4 w-full sm:w-auto"
                       disabled={
-                        createEntry.isPending ||
+                        !catalog.ready || typeof item.limit !== "number" || !Number.isFinite(item.limit) || createEntry.isPending ||
                         reading.temperature === "" ||
                         !Number.isFinite(Number(reading.temperature)) ||
                         (result === "NC" && !reading.notes.trim())
@@ -8309,6 +8327,11 @@ function FoodDefense({
   foodDefenseEntries?: DailyControlEntry[];
 }) {
   const { factoryId } = useControlFactory();
+  const catalog = useControlCatalog("food_defense", plannedTaskId);
+  const catalogCriteria = useMemo(() => factoryId ? catalog.points.map(point => ({
+    id: point.id, criterion: point.label, section: point.section || point.areas[0] || "Food Defense", implementedControls: point.implementedControls ?? "",
+  })) : [], [factoryId, catalog.points]);
+  useEffect(() => { setAssessments({}); setEvidencePhotos([]); }, [factoryId, plannedTaskId]);
   const [assessments, setAssessments] = useState<
     Record<
       string,
@@ -8327,8 +8350,8 @@ function FoodDefense({
     VerificationEvidencePhoto[]
   >([]);
   const sections = useMemo(
-    () => Array.from(new Set(FOOD_DEFENSE_CRITERIA.map(item => item.section))),
-    []
+    () => Array.from(new Set(catalogCriteria.map(item => item.section))),
+    [catalogCriteria]
   );
   const assessment = (id: string) =>
     assessments[id] ?? {
@@ -8366,8 +8389,8 @@ function FoodDefense({
     });
     return ids;
   }, [foodDefenseEntries]);
-  const completed = completedCriterionIds.size;
-  const ncItems = FOOD_DEFENSE_CRITERIA.filter(
+  const completed = catalogCriteria.filter(item => completedCriterionIds.has(item.id)).length;
+  const ncItems = catalogCriteria.filter(
     item => assessment(item.id).result === "NC"
   );
   const riskFor = (itemId: string) => {
@@ -8389,8 +8412,9 @@ function FoodDefense({
     onError: error => toast.error(error.message),
   });
   const requestMeasureSuggestion = (
-    item: (typeof FOOD_DEFENSE_CRITERIA)[number]
+    item: (typeof catalogCriteria)[number]
   ) => {
+    if (!catalog.requireReady()) return;
     const value = assessment(item.id);
     const risk = riskFor(item.id);
     if (!factoryId)
@@ -8413,7 +8437,8 @@ function FoodDefense({
       plannedTaskId,
     });
   };
-  function registerPoint(item: (typeof FOOD_DEFENSE_CRITERIA)[number]) {
+  function registerPoint(item: (typeof catalogCriteria)[number]) {
+    if (!catalog.requireReady()) return;
     if (!factoryId)
       return toast.error("Selecione a fábrica antes de registar este ponto.");
     const value = assessment(item.id);
@@ -8433,12 +8458,14 @@ function FoodDefense({
     };
     createEntry.mutate({
       module: "food_defense",
-      title: `Food Defense · ${item.id}`,
+      plannedTaskId,
+      title: `Food Defense · ${item.id}`.slice(0, 180),
       area: item.section,
       factoryId: Number(factoryId),
       result: value.result,
       notes: value.notes.trim() || "Ponto validado individualmente.",
       payload: {
+        catalogPointId: item.id,
         periodicity: "annual",
         foodDefenseCriterionId: item.id,
         foodDefenseCriterion: item.criterion,
@@ -8462,6 +8489,7 @@ function FoodDefense({
         description="Avaliação anual baseada na checklist de segurança, acessos, operações, fornecimentos e pessoal."
         icon={ShieldCheck}
       />
+      <ControlCatalogNotice catalog={catalog} />
       <div className="space-y-5">
         <Card className="border-0 panel-shadow">
           <CardHeader>
@@ -8470,7 +8498,7 @@ function FoodDefense({
           <CardContent>
             <div className="flex flex-wrap gap-3">
               <Badge className="bg-slate-100 text-slate-800 hover:bg-slate-100">
-                {completed} / {FOOD_DEFENSE_CRITERIA.length} critérios registados
+                {completed} / {catalogCriteria.length} critérios registados
               </Badge>
               <Badge
                 className={
@@ -8485,7 +8513,7 @@ function FoodDefense({
           </CardContent>
         </Card>
         {sections.map((section, sectionIndex) => {
-          const criteria = FOOD_DEFENSE_CRITERIA.filter(
+          const criteria = catalogCriteria.filter(
             item => item.section === section
           );
           const completeInSection = criteria.filter(item =>
@@ -8540,6 +8568,7 @@ function FoodDefense({
                             {item.criterion}
                           </p>
                         </div>
+                        {item.implementedControls && <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600"><span className="font-medium">Controlos implementados: </span>{item.implementedControls}</p>}
                         <Badge className={pointRegistered ? "w-fit bg-emerald-100 text-emerald-800 hover:bg-emerald-100" : "w-fit bg-amber-100 text-amber-800 hover:bg-amber-100"}>
                           {pointRegistered ? "Ponto registado" : "Ponto por registar"}
                         </Badge>
@@ -8691,7 +8720,7 @@ function FoodDefense({
                           type="button"
                           className="w-full"
                           variant={value.result === "NC" ? "destructive" : "default"}
-                          disabled={createEntry.isPending || !value.result}
+                          disabled={!catalog.ready || createEntry.isPending || !value.result}
                           onClick={() => registerPoint(item)}
                         >
                           {createEntry.isPending
@@ -8727,14 +8756,19 @@ function SuggestionBoxes({
   createEntry,
   factoryId,
   referenceDate,
+  plannedTaskId,
 }: {
   createEntry: any;
   factoryId: string;
   referenceDate?: Date | string;
+  plannedTaskId?: number;
 }) {
   const { factories } = useControlFactory();
   const factory = factories.find((item: any) => String(item.id) === factoryId);
-  const locations = [...suggestionLocationsForFactory(factory?.code)];
+  const catalog = useControlCatalog("suggestion_boxes", plannedTaskId);
+  const locationPoints = factoryId ? catalog.points : [];
+  const locations = locationPoints.map(point => point.id);
+  const locationLabel = (id: string) => locationPoints.find(point => point.id === id)?.label ?? id;
   const operationalDate = useMemo(() => {
     const source = referenceDate ? new Date(referenceDate) : new Date();
     return new Date(
@@ -8752,12 +8786,15 @@ function SuggestionBoxes({
     },
     { enabled: Boolean(factoryId) }
   ) ?? { data: undefined, isLoading: false };
-  const suggestionResults =
-    (historyQuery.data as { entries?: DailyControlEntry[] } | undefined)
-      ?.entries ?? [];
+  const suggestionResults = ((historyQuery.data as { entries?: DailyControlEntry[] } | undefined)?.entries ?? [])
+    .filter(entry => !plannedTaskId || Number(entry.payload?.plannedTaskId) === plannedTaskId);
   const verifiedLocations = useMemo(
-    () => new Set(suggestionResults.map(entry => entry.area)),
-    [suggestionResults]
+    () => new Set(suggestionResults.flatMap(entry => {
+      const id = entry.payload?.suggestionLocationId ?? entry.payload?.catalogPointId;
+      if (typeof id === "string") return [id];
+      return locationPoints.filter(point => point.label === entry.area).map(point => point.id);
+    })),
+    [suggestionResults, locationPoints]
   );
   const [location, setLocation] = useState("");
   const [count, setCount] = useState("0");
@@ -8779,13 +8816,15 @@ function SuggestionBoxes({
   );
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!location) return;
+    if (!catalog.requireReady()) return;
+    if (!location || !locations.includes(location)) return;
     createEntry.mutate({
       module: "suggestion_boxes",
-      title: `Caixa de sugestões — ${location}`,
-      area: location,
+      plannedTaskId,
+      title: `Caixa de sugestões — ${locationLabel(location)}`.slice(0, 180),
+      area: locationLabel(location),
       notes,
-      payload: { count: Number(count), triage },
+      payload: { count: Number(count), triage, suggestionLocationId: location, catalogPointId: location, suggestionLocationLabel: locationLabel(location) },
       createNonconformity: false,
       severity: "low",
     });
@@ -8797,6 +8836,7 @@ function SuggestionBoxes({
         description="Selecione a fábrica ou linha para ver apenas as caixas que lhe estão associadas."
         icon={Lightbulb}
       />
+      <ControlCatalogNotice catalog={catalog} />
       {factoryId && locations.length ? (
         <Card className="border-0 bg-teal-50/70 shadow-sm">
           <CardHeader className="pb-3">
@@ -8822,7 +8862,7 @@ function SuggestionBoxes({
                         <CircleAlert className="h-5 w-5 shrink-0 text-amber-700" />
                       )}
                       <span className="truncate text-sm font-medium text-slate-900">
-                        {item}
+                        {locationLabel(item)}
                       </span>
                     </div>
                     <Badge
@@ -8881,7 +8921,7 @@ function SuggestionBoxes({
                       <SelectContent>
                         {locations.map(item => (
                           <SelectItem key={item} value={item}>
-                            {item}
+                            {locationLabel(item)}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -8906,7 +8946,7 @@ function SuggestionBoxes({
                         {["Por triagem", "Em análise", "Triada", "Fechada"].map(
                           item => (
                             <SelectItem key={item} value={item}>
-                              {item}
+                              {locationLabel(item)}
                             </SelectItem>
                           )
                         )}
@@ -8915,7 +8955,7 @@ function SuggestionBoxes({
                   </div>
                 </div>
                 <Notes value={notes} onChange={setNotes} />
-                <Button className="w-full" size="lg">
+                <Button className="w-full" size="lg" disabled={!catalog.ready || createEntry.isPending || !locations.includes(location)}>
                   {verifiedLocations.has(location)
                     ? "Registar verificação adicional"
                     : "Registar área verificada"}

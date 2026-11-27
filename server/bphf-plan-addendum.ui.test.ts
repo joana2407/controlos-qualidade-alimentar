@@ -15,6 +15,11 @@ describe("adendas aos planos BPHF", () => {
     expect(controlsPage).toContain("Verificações adicionais");
     expect(controlsPage).toContain("Publicar adenda BPHF");
     expect(controlsPage).toContain("já incluída");
+    expect(controlsPage).toContain("const addendumBphfOptions = bphfCatalog?.data");
+    expect(controlsPage).toContain("activeCatalogLabels(");
+    expect(controlsPage).toContain("const additionalBphfOptions = addendumBphfOptions.filter(");
+    expect(controlsPage).toContain("disabled={alreadyIncluded}");
+    expect(controlsPage).toContain("bphfCriteria: selectedAddendumCriteria");
   });
 
   it("protege a adenda no servidor e impede critérios repetidos", () => {
@@ -23,6 +28,9 @@ describe("adendas aos planos BPHF", () => {
     expect(qualityRouter).toContain("As verificações selecionadas já fazem parte deste plano ou de uma adenda anterior.");
     expect(qualityRouter).toContain("parentTaskId: parent.id");
     expect(qualityRouter).toContain("planRevision");
+    expect(qualityRouter).toContain('const catalog = await getControlCatalog(db, "bphf");');
+    expect(qualityRouter).toContain("catalogPointsForFactory(catalog, parent.factoryId ?? 0).map(point => point.label)");
+    expect(qualityRouter).toContain("Selecione verificações BPHF ativas para esta fábrica.");
   });
 
   it("mantém a rastreabilidade da versão original e da adenda na tarefa", () => {
@@ -47,7 +55,10 @@ describe("adendas aos planos BPHF", () => {
     expect(qualityRouter).toContain("bphfCriterionTaskIds");
     expect(moduleControl).toContain("Plano atualizado ·");
     expect(moduleControl).toContain("bphfPlannedTaskIds");
-    expect(moduleControl).toContain("plannedTaskId: bphfCriterionTaskIds?.[criterion] ?? plannedTaskId");
+    expect(moduleControl).toContain('useControlCatalog("bphf", plannedTaskId)');
+    expect(moduleControl).toContain("const plannedPoints = useMemo(() => catalog.points.filter(point =>");
+    expect(moduleControl).toContain("bphfCriteria.includes(point.id) || bphfCriteria.includes(point.label)");
+    expect(moduleControl).toContain("plannedTaskId: bphfCriterionTaskIds?.[criterion] ?? bphfCriterionTaskIds?.[point.label] ?? plannedTaskId");
   });
 
   it("identifica no Painel Hoje que a tarefa BPHF é uma adenda e mostra o critério acrescentado", () => {

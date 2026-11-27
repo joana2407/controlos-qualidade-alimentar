@@ -48,6 +48,7 @@ import {
   operationalBusinessDayAfter,
 } from "@/lib/businessCalendar";
 import { trpc } from "@/lib/trpc";
+import type { ControlCatalog } from "@shared/control-catalog";
 import {
   AlertTriangle,
   Boxes,
@@ -68,6 +69,7 @@ import {
   MessageSquareText,
   Microscope,
   Pencil,
+  Settings2,
   ShieldCheck,
   ThermometerSnowflake,
   Trash2,
@@ -93,12 +95,76 @@ const icons = {
   food_defense: ShieldCheck,
 } as const;
 const sharedModules = new Set(["dispatch_control", "internal_analysis"]);
-const BPHF_PLAN_INSPECTIONS = [
+// Apenas para apresentação provisória e planos antigos sem snapshot.
+const LEGACY_BPHF_PLAN_INSPECTIONS = [
   "Estado de limpeza e conservação do fardamento",
   "Higienização das mãos dos manipuladores",
   "Cumprimento geral das regras de BPHF",
   "Estado de limpeza e organização dos cacifos do pessoal e de trabalho",
 ] as const;
+
+type PlanCatalogQuery = {
+  data?: ControlCatalog;
+  isError?: boolean;
+  error?: { message: string } | null;
+  refetch?: () => unknown;
+};
+
+function activeCatalogLabels(catalog: ControlCatalog, factoryIds: number[]) {
+  return Array.from(
+    new Set(
+      catalog.points
+        .filter(
+          point =>
+            point.active &&
+            (!factoryIds.length ||
+              factoryIds.some(id => point.factoryIds.includes(id)))
+        )
+        .map(point => point.label)
+    )
+  );
+}
+
+function catalogUnavailable(query: PlanCatalogQuery | undefined) {
+  // O fallback só apresenta opções provisórias; nunca permite publicação.
+  return !query?.data || Boolean(query.isError);
+}
+
+function PlanCatalogStatus({
+  label,
+  query,
+}: {
+  label: string;
+  query: PlanCatalogQuery | undefined;
+}) {
+  if (!catalogUnavailable(query)) return null;
+  return (
+    <div
+      role={query?.isError ? "alert" : "status"}
+      className={`rounded-lg border p-3 text-sm ${query?.isError ? "border-red-200 bg-red-50 text-red-900" : "border-sky-200 bg-sky-50 text-sky-900"}`}
+    >
+      <p>
+        {query?.isError
+          ? `Não foi possível carregar a configuração de ${label}. A publicação está bloqueada até recuperar o catálogo.`
+          : `A carregar a configuração de ${label}… Aguarde antes de publicar.`}
+      </p>
+      {query?.isError && query.error?.message && (
+        <p className="mt-1 text-xs">{query.error.message}</p>
+      )}
+      {query?.isError && query.refetch && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mt-2"
+          onClick={() => void query.refetch?.()}
+        >
+          Tentar novamente
+        </Button>
+      )}
+    </div>
+  );
+}
 
 type ModuleProgress = {
   expected: number;
@@ -377,6 +443,18 @@ export default function Controls() {
   const utils = trpc.useUtils();
   const meta = trpc.quality.metadata.useQuery();
   const team = trpc.quality.accessStatus.useQuery();
+  const bphfCatalog = trpc.controlConfiguration?.catalog?.useQuery(
+    { module: "bphf" },
+    { enabled: canManage }
+  );
+  const metalCatalog = trpc.controlConfiguration?.catalog?.useQuery(
+    { module: "metal_detectors" },
+    { enabled: canManage }
+  );
+  const temperatureCatalog = trpc.controlConfiguration?.catalog?.useQuery(
+    { module: "temperature_controls" },
+    { enabled: canManage }
+  );
   const [open, setOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
   const [factoryId, setFactoryId] = useState("");
@@ -402,25 +480,34 @@ export default function Controls() {
   const [planFactoryIds, setPlanFactoryIds] = useState<number[]>([]);
   const [planAssigneeIds, setPlanAssigneeIds] = useState<number[]>([]);
   const [planModules, setPlanModules] = useState<string[]>([]);
-  const [planBphfCriteria, setPlanBphfCriteria] = useState<string[]>([
-    ...BPHF_PLAN_INSPECTIONS,
-  ]);
-  const [planMetalDetectorLinesByFactory, setPlanMetalDetectorLinesByFactory] = useState<Record<number, string[]>>({});
+  // null significa «Todas»: acompanha o carregamento e a aplicabilidade sem
+  // sobrescrever uma seleção manual, incluindo a escolha explícita «Limpar».
+  const [planBphfCriteria, setPlanBphfCriteria] = useState<string[] | null>(
+    null
+  );
+  const [planMetalDetectorLinesByFactory, setPlanMetalDetectorLinesByFactory] =
+    useState<Record<number, string[]>>({});
   const [lastPlanPublication, setLastPlanPublication] = useState<Array<{
     date: string;
     created: number;
     alreadyPresent: number;
   }> | null>(null);
   const [progressDate, setProgressDate] = useState(currentCalendarDate);
-  const [addendumTask, setAddendumTask] = useState<{ id: number; title: string; criteria: string[] }>({ id: 0, title: "", criteria: [] });
-  const [addendumCriteria, setAddendumCriteria] = useState<string[]>([]);
+  const [addendumTask, setAddendumTask] = useState<{
+    id: number;
+    title: string;
+    criteria: string[];
+    factoryId: number | null;
+  }>({ id: 0, title: "", criteria: [], factoryId: null });
+  const [addendumCriteria, setAddendumCriteria] = useState<string[] | null>(
+    null
+  );
 
   const taskFilterInput = useMemo(
-    () =>
-      ({
-        factoryId: taskFactoryFilter ? Number(taskFactoryFilter) : undefined,
-        viewerProfileId: activeProfile?.id,
-      }),
+    () => ({
+      factoryId: taskFactoryFilter ? Number(taskFactoryFilter) : undefined,
+      viewerProfileId: activeProfile?.id,
+    }),
     [activeProfile?.id, taskFactoryFilter]
   );
   const progressDateInput = useMemo(
@@ -428,14 +515,60 @@ export default function Controls() {
     [progressDate]
   );
   const metalLinesByFactory = useMemo(
-    () => Object.fromEntries((meta.data?.factories ?? []).map(factory => [
-      factory.id,
-      (meta.data?.areas ?? [])
-        .filter(area => area.group === "metal" && area.factoryId === factory.id)
-        .map(area => area.name),
-    ])) as Record<number, string[]>,
-    [meta.data?.areas, meta.data?.factories]
+    () =>
+      Object.fromEntries(
+        (meta.data?.factories ?? []).map(factory => [
+          factory.id,
+          metalCatalog?.data
+            ? activeCatalogLabels(metalCatalog.data, [factory.id])
+            : Array.from(
+                new Set(
+                  (meta.data?.areas ?? [])
+                    .filter(
+                      area =>
+                        area.group === "metal" &&
+                        area.factoryId === factory.id &&
+                        ![false, "false"].includes(
+                          (area as { active?: boolean | string }).active ?? true
+                        )
+                    )
+                    .map(area => area.name)
+                )
+              ),
+        ])
+      ) as Record<number, string[]>,
+    [metalCatalog?.data, meta.data?.areas, meta.data?.factories]
   );
+  const planBphfOptions = useMemo(
+    () =>
+      bphfCatalog?.data
+        ? activeCatalogLabels(bphfCatalog.data, planFactoryIds)
+        : [...LEGACY_BPHF_PLAN_INSPECTIONS],
+    [bphfCatalog?.data, planFactoryIds]
+  );
+  const selectedPlanBphfCriteria =
+    planBphfCriteria === null
+      ? planBphfOptions
+      : Array.from(new Set(planBphfCriteria)).filter(criterion =>
+          planBphfOptions.includes(criterion)
+        );
+  const temperatureFactories = (meta.data?.factories ?? []).filter(factory =>
+    temperatureCatalog?.data?.points.some(
+      point => point.active && point.factoryIds.includes(factory.id)
+    )
+  );
+  const planCatalogBlocked =
+    (planModules.includes("bphf") && catalogUnavailable(bphfCatalog)) ||
+    (planModules.includes("metal_detectors") &&
+      catalogUnavailable(metalCatalog)) ||
+    (planModules.includes("temperature_controls") &&
+      catalogUnavailable(temperatureCatalog));
+  const selectedMetalLines = (factoryId: number) => {
+    const available = metalLinesByFactory[factoryId] ?? [];
+    return Array.from(
+      new Set(planMetalDetectorLinesByFactory[factoryId] ?? available)
+    ).filter(line => available.includes(line));
+  };
   const planMetalDetectorOptions = useMemo(
     () =>
       planFactoryIds.flatMap(factoryId =>
@@ -463,6 +596,35 @@ export default function Controls() {
     { enabled: Boolean(observationScope) }
   );
   const tasks = trpc.quality.listTasks.useQuery(taskFilterInput);
+
+  const addendumBphfOptions = bphfCatalog?.data
+    ? activeCatalogLabels(
+        bphfCatalog.data,
+        addendumTask.factoryId ? [addendumTask.factoryId] : []
+      )
+    : [...LEGACY_BPHF_PLAN_INSPECTIONS];
+  const alreadyIncludedBphfCriteria = Array.from(
+    new Set([
+      ...addendumTask.criteria,
+      ...(tasks.data ?? [])
+        .filter(
+          task =>
+            task.parentTaskId === addendumTask.id
+        )
+        .flatMap(task =>
+          Array.isArray(task.bphfCriteria) ? task.bphfCriteria : []
+        ),
+    ])
+  );
+  const additionalBphfOptions = addendumBphfOptions.filter(
+    criterion => !alreadyIncludedBphfCriteria.includes(criterion)
+  );
+  const selectedAddendumCriteria =
+    addendumCriteria === null
+      ? additionalBphfOptions
+      : Array.from(new Set(addendumCriteria)).filter(criterion =>
+          additionalBphfOptions.includes(criterion)
+        );
 
   useEffect(() => {
     const taskId = Number(
@@ -526,9 +688,11 @@ export default function Controls() {
   const addBphfPlanAddendum = trpc.quality.addBphfPlanAddendum.useMutation({
     onSuccess: result => {
       invalidateTasks();
-      setAddendumTask({ id: 0, title: "", criteria: [] });
-      setAddendumCriteria([]);
-      toast.success(`Adenda publicada com ${result.bphfCriteria.length} verificação(ões) adicional(is).`);
+      setAddendumTask({ id: 0, title: "", criteria: [], factoryId: null });
+      setAddendumCriteria(null);
+      toast.success(
+        `Adenda publicada com ${result.bphfCriteria.length} verificação(ões) adicional(is).`
+      );
     },
     onError: error => toast.error(error.message),
   });
@@ -536,7 +700,7 @@ export default function Controls() {
     onSuccess: result => {
       invalidateTasks();
       setPlanModules([]);
-      setPlanBphfCriteria([...BPHF_PLAN_INSPECTIONS]);
+      setPlanBphfCriteria(null);
       setPlanMetalDetectorLinesByFactory({});
       setPlanDates([]);
       setLastPlanPublication(result.dates ?? null);
@@ -590,19 +754,50 @@ export default function Controls() {
         : current
     );
   }
-  function openBphfAddendum(task: { id: number; title: string; bphfCriteria?: string[] | null }) {
-    const originalCriteria = Array.isArray(task.bphfCriteria) ? task.bphfCriteria : [];
-    setAddendumTask({ id: task.id, title: task.title, criteria: originalCriteria });
-    setAddendumCriteria(BPHF_PLAN_INSPECTIONS.filter(criterion => !originalCriteria.includes(criterion)));
+  function openBphfAddendum(task: {
+    id: number;
+    title: string;
+    factoryId: number | null;
+    bphfCriteria?: string[] | null;
+    catalogSnapshot?: unknown;
+  }) {
+    const snapshot = task.catalogSnapshot as ControlCatalog | null | undefined;
+    const originalCriteria = Array.isArray(task.bphfCriteria)
+      ? task.bphfCriteria
+      : snapshot?.module === "bphf" && Array.isArray(snapshot.points)
+        ? activeCatalogLabels(snapshot, task.factoryId ? [task.factoryId] : [])
+        : [...LEGACY_BPHF_PLAN_INSPECTIONS];
+    setAddendumTask({
+      id: task.id,
+      title: task.title,
+      criteria: Array.from(new Set(originalCriteria)),
+      factoryId: task.factoryId,
+    });
+    setAddendumCriteria(null);
   }
   function toggleAddendumCriterion(criterion: string) {
-    setAddendumCriteria(current => current.includes(criterion) ? current.filter(item => item !== criterion) : [...current, criterion]);
+    setAddendumCriteria(current => {
+      const selected = current ?? additionalBphfOptions;
+      return selected.includes(criterion)
+        ? selected.filter(item => item !== criterion)
+        : [...selected, criterion];
+    });
   }
   function submitBphfAddendum(event: FormEvent) {
     event.preventDefault();
     if (!addendumTask.id) return;
-    if (!addendumCriteria.length) return toast.error("Selecione pelo menos uma verificação BPHF para a adenda.");
-    addBphfPlanAddendum.mutate({ parentTaskId: addendumTask.id, bphfCriteria: addendumCriteria as (typeof BPHF_PLAN_INSPECTIONS)[number][] });
+    if (catalogUnavailable(bphfCatalog))
+      return toast.error(
+        "Aguarde a configuração BPHF antes de publicar a adenda."
+      );
+    if (!selectedAddendumCriteria.length)
+      return toast.error(
+        "Selecione pelo menos uma verificação BPHF adicional e ativa para esta fábrica."
+      );
+    addBphfPlanAddendum.mutate({
+      parentTaskId: addendumTask.id,
+      bphfCriteria: selectedAddendumCriteria,
+    });
   }
   function togglePlanModule(id: string) {
     setPlanModules(current =>
@@ -612,11 +807,12 @@ export default function Controls() {
     );
   }
   function togglePlanBphfCriterion(criterion: string) {
-    setPlanBphfCriteria(current =>
-      current.includes(criterion)
-        ? current.filter(item => item !== criterion)
-        : [...current, criterion]
-    );
+    setPlanBphfCriteria(current => {
+      const selected = current ?? planBphfOptions;
+      return selected.includes(criterion)
+        ? selected.filter(item => item !== criterion)
+        : [...selected, criterion];
+    });
   }
   function togglePlanFactory(id: number) {
     setPlanFactoryIds(current => {
@@ -626,17 +822,19 @@ export default function Controls() {
           const { [id]: _, ...remaining } = linesByFactory;
           return remaining;
         }
-        return {
-          ...linesByFactory,
-          [id]: linesByFactory[id] ?? metalLinesByFactory[id] ?? [],
-        };
+        // Sem seleção explícita, usar todas as linhas ativas ao carregar o catálogo.
+        return linesByFactory;
       });
       return selected ? current.filter(item => item !== id) : [...current, id];
     });
   }
   function togglePlanMetalDetectorLine(factoryId: number, line: string) {
     setPlanMetalDetectorLinesByFactory(current => {
-      const selectedLines = current[factoryId] ?? [];
+      const selectedLines = (
+        current[factoryId] ??
+        metalLinesByFactory[factoryId] ??
+        []
+      ).filter(item => (metalLinesByFactory[factoryId] ?? []).includes(item));
       return {
         ...current,
         [factoryId]: selectedLines.includes(line)
@@ -670,15 +868,39 @@ export default function Controls() {
       return toast.error("Selecione pelo menos um responsável.");
     if (!planModules.length)
       return toast.error("Selecione pelo menos um controlo.");
-    if (planModules.includes("bphf") && !planBphfCriteria.length)
-      return toast.error("Selecione pelo menos uma inspeção BPHF.");
+    if (planCatalogBlocked)
+      return toast.error(
+        "Aguarde a configuração dos controlos selecionados antes de publicar o plano."
+      );
+    if (planModules.includes("bphf") && !selectedPlanBphfCriteria.length)
+      return toast.error(
+        "Selecione pelo menos uma inspeção BPHF ativa e aplicável às fábricas selecionadas."
+      );
     if (planModules.includes("metal_detectors")) {
-      const factoriesWithDetectorLines = planFactoryIds.filter(factoryId => (metalLinesByFactory[factoryId] ?? []).length);
+      const factoriesWithDetectorLines = planFactoryIds.filter(
+        factoryId => (metalLinesByFactory[factoryId] ?? []).length
+      );
       if (!planMetalDetectorOptions.length)
-        return toast.error("Selecione uma fábrica com linhas de Detetores configuradas.");
-      if (factoriesWithDetectorLines.some(factoryId => !(planMetalDetectorLinesByFactory[factoryId] ?? []).length))
-        return toast.error("Selecione pelo menos uma linha de Detetores em cada fábrica aplicável.");
+        return toast.error(
+          "Selecione uma fábrica com linhas de Detetores configuradas."
+        );
+      if (
+        factoriesWithDetectorLines.some(
+          factoryId => !selectedMetalLines(factoryId).length
+        )
+      )
+        return toast.error(
+          "Selecione pelo menos uma linha de Detetores em cada fábrica aplicável."
+        );
     }
+    if (
+      planModules.includes("temperature_controls") &&
+      temperatureCatalog &&
+      !temperatureFactories.some(factory => planFactoryIds.includes(factory.id))
+    )
+      return toast.error(
+        "Selecione uma fábrica com equipamentos de temperatura ativos e configurados."
+      );
     const dates = planDates.map(value => new Date(`${value}T12:00:00`));
     if (dates.some(date => !isOperationalBusinessDay(date)))
       return toast.error(
@@ -690,10 +912,19 @@ export default function Controls() {
       assigneeProfileIds: planAssigneeIds,
       modules: planModules as (typeof MODULES)[number]["id"][],
       bphfCriteria: planModules.includes("bphf")
-        ? (planBphfCriteria as (typeof BPHF_PLAN_INSPECTIONS)[number][])
+        ? selectedPlanBphfCriteria
         : undefined,
       metalDetectorLinesByFactory: planModules.includes("metal_detectors")
-        ? Object.fromEntries(planFactoryIds.filter(factoryId => (metalLinesByFactory[factoryId] ?? []).length).map(factoryId => [String(factoryId), planMetalDetectorLinesByFactory[factoryId] ?? []]))
+        ? Object.fromEntries(
+            planFactoryIds
+              .filter(
+                factoryId => (metalLinesByFactory[factoryId] ?? []).length
+              )
+              .map(factoryId => [
+                String(factoryId),
+                selectedMetalLines(factoryId),
+              ])
+          )
         : undefined,
     });
   }
@@ -1246,7 +1477,8 @@ export default function Controls() {
                             <div>
                               <Label>Inspeções BPHF a realizar</Label>
                               <p className="mt-1 text-xs text-slate-600">
-                                Apenas estas inspeções serão exigidas, em cada Área/Zona aplicável, nas datas do plano.
+                                Apenas estas inspeções serão exigidas, em cada
+                                Área/Zona aplicável, nas datas do plano.
                               </p>
                             </div>
                             <div className="flex gap-2">
@@ -1254,11 +1486,7 @@ export default function Controls() {
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                onClick={() =>
-                                  setPlanBphfCriteria([
-                                    ...BPHF_PLAN_INSPECTIONS,
-                                  ])
-                                }
+                                onClick={() => setPlanBphfCriteria(null)}
                               >
                                 Todas
                               </Button>
@@ -1272,19 +1500,54 @@ export default function Controls() {
                               </Button>
                             </div>
                           </div>
+                          <PlanCatalogStatus label="BPHF" query={bphfCatalog} />
+                          {!planBphfOptions.length &&
+                            !catalogUnavailable(bphfCatalog) && (
+                              <p className="text-sm text-amber-800">
+                                Sem inspeções BPHF ativas para as fábricas
+                                selecionadas. Configure o controlo ou altere as
+                                fábricas.
+                              </p>
+                            )}
                           <div className="grid gap-2 rounded-lg border bg-white p-3 sm:grid-cols-2">
-                            {BPHF_PLAN_INSPECTIONS.map(criterion => (
+                            {planBphfOptions.map(criterion => (
                               <label
                                 key={criterion}
                                 className="flex items-start gap-2 text-sm text-slate-800"
                               >
                                 <Checkbox
-                                  checked={planBphfCriteria.includes(criterion)}
+                                  checked={selectedPlanBphfCriteria.includes(
+                                    criterion
+                                  )}
                                   onCheckedChange={() =>
                                     togglePlanBphfCriterion(criterion)
                                   }
                                 />
-                                <span>{criterion}</span>
+                                <span>
+                                  {criterion}
+                                  {bphfCatalog?.data &&
+                                    planFactoryIds.length > 1 && (
+                                      <span className="mt-1 block text-xs text-slate-500">
+                                        {(meta.data?.factories ?? [])
+                                          .filter(
+                                            factory =>
+                                              planFactoryIds.includes(
+                                                factory.id
+                                              ) &&
+                                              bphfCatalog.data.points.some(
+                                                point =>
+                                                  point.active &&
+                                                  point.label === criterion &&
+                                                  point.factoryIds.includes(
+                                                    factory.id
+                                                  )
+                                              )
+                                          )
+                                          .map(factory => factory.name)
+                                          .join(" · ")}
+                                      </span>
+                                    )}
+                                </span>
                               </label>
                             ))}
                           </div>
@@ -1295,27 +1558,135 @@ export default function Controls() {
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
                               <Label>Linhas de Detetores a inspecionar</Label>
-                              <p className="mt-1 text-xs text-slate-600">Apenas estas linhas serão exigidas nas fábricas selecionadas, nas datas do plano.</p>
+                              <p className="mt-1 text-xs text-slate-600">
+                                Apenas estas linhas serão exigidas nas fábricas
+                                selecionadas, nas datas do plano.
+                              </p>
                             </div>
                             <div className="flex gap-2">
-                              <Button type="button" variant="outline" size="sm" onClick={() => setPlanMetalDetectorLinesByFactory(current => Object.fromEntries(planFactoryIds.map(factoryId => [factoryId, metalLinesByFactory[factoryId] ?? current[factoryId] ?? []]))) }>Todas</Button>
-                              <Button type="button" variant="outline" size="sm" onClick={() => setPlanMetalDetectorLinesByFactory(current => ({ ...current, ...Object.fromEntries(planFactoryIds.map(factoryId => [factoryId, []])) }))}>Limpar</Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  setPlanMetalDetectorLinesByFactory({})
+                                }
+                              >
+                                Todas
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  setPlanMetalDetectorLinesByFactory(
+                                    current => ({
+                                      ...current,
+                                      ...Object.fromEntries(
+                                        planFactoryIds.map(factoryId => [
+                                          factoryId,
+                                          [],
+                                        ])
+                                      ),
+                                    })
+                                  )
+                                }
+                              >
+                                Limpar
+                              </Button>
                             </div>
                           </div>
+                          <PlanCatalogStatus
+                            label="Detetores"
+                            query={metalCatalog}
+                          />
+                          {!planMetalDetectorOptions.length &&
+                            !catalogUnavailable(metalCatalog) && (
+                              <p className="text-sm text-amber-800">
+                                Selecione uma fábrica com linhas de Detetores
+                                ativas.
+                              </p>
+                            )}
                           <div className="grid gap-2 rounded-lg border bg-white p-3 sm:grid-cols-2">
-                            {planMetalDetectorOptions.map(({ factoryId, line, key }) => (
-                              <label key={key} className="flex items-start gap-2 text-sm text-slate-800">
-                                <Checkbox checked={(planMetalDetectorLinesByFactory[factoryId] ?? []).includes(line)} onCheckedChange={() => togglePlanMetalDetectorLine(factoryId, line)} />
-                                <span>{line}</span>
-                              </label>
-                            ))}
+                            {planMetalDetectorOptions.map(
+                              ({ factoryId, line, key }) => (
+                                <label
+                                  key={key}
+                                  className="flex items-start gap-2 text-sm text-slate-800"
+                                >
+                                  <Checkbox
+                                    checked={selectedMetalLines(
+                                      factoryId
+                                    ).includes(line)}
+                                    onCheckedChange={() =>
+                                      togglePlanMetalDetectorLine(
+                                        factoryId,
+                                        line
+                                      )
+                                    }
+                                  />
+                                  <span>
+                                    {line}
+                                    {planFactoryIds.length > 1 && (
+                                      <span className="mt-1 block text-xs text-slate-500">
+                                        {factoryName(factoryId)}
+                                      </span>
+                                    )}
+                                  </span>
+                                </label>
+                              )
+                            )}
                           </div>
+                        </div>
+                      )}
+                      {planModules.includes("temperature_controls") && (
+                        <div className="space-y-2 lg:col-span-3">
+                          <Label>Equipamentos de temperatura por fábrica</Label>
+                          <PlanCatalogStatus
+                            label="Temperaturas"
+                            query={temperatureCatalog}
+                          />
+                          {temperatureCatalog?.data && (
+                            <div className="rounded-lg border bg-white p-3 text-sm text-slate-700">
+                              <p>
+                                Apenas são publicados controlos nas fábricas
+                                selecionadas com equipamentos ativos.
+                              </p>
+                              {temperatureFactories
+                                .filter(factory =>
+                                  planFactoryIds.includes(factory.id)
+                                )
+                                .map(factory => (
+                                  <p key={factory.id} className="mt-2">
+                                    <span className="font-medium">
+                                      {factory.name}
+                                    </span>{" "}
+                                    ·{" "}
+                                    {activeCatalogLabels(
+                                      temperatureCatalog.data,
+                                      [factory.id]
+                                    ).join(" · ")}
+                                  </p>
+                                ))}
+                              {!temperatureFactories.some(factory =>
+                                planFactoryIds.includes(factory.id)
+                              ) && (
+                                <p className="mt-2 text-amber-800">
+                                  Selecione uma fábrica com equipamentos ativos.
+                                  Pode configurar equipamentos em qualquer
+                                  fábrica.
+                                </p>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                       <div className="flex items-end">
                         <Button
                           className="w-full"
-                          disabled={publishDailyPlan.isPending}
+                          disabled={
+                            publishDailyPlan.isPending || planCatalogBlocked
+                          }
                         >
                           {publishDailyPlan.isPending
                             ? "A publicar…"
@@ -1420,10 +1791,7 @@ export default function Controls() {
                 key={item.id}
                 className="group h-full border-0 panel-shadow transition-all hover:-translate-y-0.5 hover:shadow-xl"
               >
-                <Link
-                  href={controlTarget}
-                  className="block cursor-pointer"
-                >
+                <Link href={controlTarget} className="block cursor-pointer">
                   <CardHeader>
                     <div className="flex items-start justify-between">
                       <div className="rounded-xl bg-slate-100 p-3 text-slate-700">
@@ -1468,6 +1836,19 @@ export default function Controls() {
                   >
                     Abrir controlo
                   </Link>
+                  {canManage && (
+                    <Button
+                      asChild
+                      variant="outline"
+                      size="sm"
+                      className="mt-3 w-full"
+                    >
+                      <Link href={`/configuracao?control=${item.id}`}>
+                        <Settings2 className="mr-2 h-4 w-4" />
+                        Configurar controlo
+                      </Link>
+                    </Button>
+                  )}
                 </CardContent>
               </Card>
             );
@@ -1593,7 +1974,19 @@ export default function Controls() {
                           key={task.id}
                         >
                           <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2"><p className="font-medium">{task.title}</p>{task.module === "bphf" && task.area === "Plano do Dia" && <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${task.parentTaskId ? "bg-violet-100 text-violet-800" : "bg-teal-100 text-teal-800"}`}>{task.parentTaskId ? `Adenda · versão ${task.planRevision ?? 2}` : `Plano original · versão ${task.planRevision ?? 1}`}</span>}</div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="font-medium">{task.title}</p>
+                              {task.module === "bphf" &&
+                                task.area === "Plano do Dia" && (
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${task.parentTaskId ? "bg-violet-100 text-violet-800" : "bg-teal-100 text-teal-800"}`}
+                                  >
+                                    {task.parentTaskId
+                                      ? `Adenda · versão ${task.planRevision ?? 2}`
+                                      : `Plano original · versão ${task.planRevision ?? 1}`}
+                                  </span>
+                                )}
+                            </div>
                             {task.description && (
                               <p className="mt-1 text-sm text-slate-700">
                                 {task.description}
@@ -1605,47 +1998,95 @@ export default function Controls() {
                             </p>
                             {task.sourceEntryId && task.incidenceOrigin ? (
                               <div className="mt-3 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-xs leading-5 text-violet-950">
-                                <p className="font-semibold">Incidência de origem · {task.incidenceOrigin.title}</p>
+                                <p className="font-semibold">
+                                  Incidência de origem ·{" "}
+                                  {task.incidenceOrigin.title}
+                                </p>
                                 <p className="mt-1">
                                   {task.incidenceOrigin.collaboratorName
                                     ? `Colaborador avaliado: ${task.incidenceOrigin.collaboratorName} · `
                                     : "Sem colaborador identificado · "}
-                                  {task.incidenceOrigin.factoryName} · {task.incidenceOrigin.area} · ocorrência em {task.incidenceOrigin.occurredOn}
+                                  {task.incidenceOrigin.factoryName} ·{" "}
+                                  {task.incidenceOrigin.area} · ocorrência em{" "}
+                                  {task.incidenceOrigin.occurredOn}
                                 </p>
-                                {(task.incidenceOrigin.productName || task.incidenceOrigin.lotNumber || task.incidenceOrigin.notes || task.incidenceOrigin.observation) ? (
+                                {task.incidenceOrigin.productName ||
+                                task.incidenceOrigin.lotNumber ||
+                                task.incidenceOrigin.notes ||
+                                task.incidenceOrigin.observation ? (
                                   <p className="mt-1 text-violet-800">
-                                    {[task.incidenceOrigin.productName && `Produto: ${task.incidenceOrigin.productName}`, task.incidenceOrigin.lotNumber && `Lote: ${task.incidenceOrigin.lotNumber}`, task.incidenceOrigin.notes && `Observações: ${task.incidenceOrigin.notes}`, task.incidenceOrigin.observation && `Detalhe: ${task.incidenceOrigin.observation}`].filter(Boolean).join(" · ")}
+                                    {[
+                                      task.incidenceOrigin.productName &&
+                                        `Produto: ${task.incidenceOrigin.productName}`,
+                                      task.incidenceOrigin.lotNumber &&
+                                        `Lote: ${task.incidenceOrigin.lotNumber}`,
+                                      task.incidenceOrigin.notes &&
+                                        `Observações: ${task.incidenceOrigin.notes}`,
+                                      task.incidenceOrigin.observation &&
+                                        `Detalhe: ${task.incidenceOrigin.observation}`,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ")}
                                   </p>
                                 ) : null}
                                 {task.incidenceOrigin.evidencePhotos?.length ? (
                                   <div className="mt-2 flex flex-wrap items-center gap-2">
-                                    <span className="font-medium text-violet-900">Fotografias da origem:</span>
-                                    {task.incidenceOrigin.evidencePhotos.map(photo => (
-                                      <a key={photo.url} href={photo.url} target="_blank" rel="noreferrer" className="overflow-hidden rounded-md border border-violet-200 focus:outline-none focus:ring-2 focus:ring-violet-700">
-                                        <img src={photo.url} alt={`Evidência da incidência de origem: ${photo.fileName}`} className="h-12 w-12 object-cover" />
-                                      </a>
-                                    ))}
+                                    <span className="font-medium text-violet-900">
+                                      Fotografias da origem:
+                                    </span>
+                                    {task.incidenceOrigin.evidencePhotos.map(
+                                      photo => (
+                                        <a
+                                          key={photo.url}
+                                          href={photo.url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="overflow-hidden rounded-md border border-violet-200 focus:outline-none focus:ring-2 focus:ring-violet-700"
+                                        >
+                                          <img
+                                            src={photo.url}
+                                            alt={`Evidência da incidência de origem: ${photo.fileName}`}
+                                            className="h-12 w-12 object-cover"
+                                          />
+                                        </a>
+                                      )
+                                    )}
                                   </div>
                                 ) : null}
-                                {task.incidenceOrigin.sourceEntryId && MODULES.some(item => item.id === task.incidenceOrigin?.module) ? (
+                                {task.incidenceOrigin.sourceEntryId &&
+                                MODULES.some(
+                                  item =>
+                                    item.id === task.incidenceOrigin?.module
+                                ) ? (
                                   <Link
                                     href={`/controlos/${task.incidenceOrigin.module}?${new URLSearchParams({ plannedDate: task.incidenceOrigin.occurredOn, entryId: String(task.incidenceOrigin.sourceEntryId), view: "results", ...(task.factoryId ? { factoryId: String(task.factoryId) } : {}) }).toString()}`}
                                     className="mt-2 inline-flex items-center gap-1 font-semibold text-violet-800 underline-offset-2 hover:underline"
                                   >
-                                    <Eye className="h-3.5 w-3.5" /> Abrir verificação original
+                                    <Eye className="h-3.5 w-3.5" />
+                                    Abrir verificação original
                                   </Link>
                                 ) : null}
                               </div>
                             ) : null}
-                            {task.module === "bphf" && task.area === "Plano do Dia" && task.createdAt && <p className="mt-1 text-xs text-violet-700">Publicado em {dateFormat(task.createdAt, true)} · {task.parentTaskId ? "ligada ao plano original" : "base do plano"}</p>}
+                            {task.module === "bphf" &&
+                              task.area === "Plano do Dia" &&
+                              task.createdAt && (
+                                <p className="mt-1 text-xs text-violet-700">
+                                  Publicado em{" "}
+                                  {dateFormat(task.createdAt, true)} ·{" "}
+                                  {task.parentTaskId
+                                    ? "ligada ao plano original"
+                                    : "base do plano"}
+                                </p>
+                              )}
                             {task.status === "completed" &&
                               task.executionReport && (
                                 <div className="mt-3 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-950">
                                   <p className="font-semibold">
                                     {task.sourceEntryId
                                       ? "Observações da verificação de seguimento"
-                                      : "Relatório de execução"}{" "}·{" "}
-                                    {task.executionReport.result}
+                                      : "Relatório de execução"}{" "}
+                                    · {task.executionReport.result}
                                   </p>
                                   <p className="mt-1">
                                     {task.executionReport.notes}
@@ -1710,18 +2151,20 @@ export default function Controls() {
                                   : "Preencher relatório"}
                               </Button>
                             )}
-                            {canManage && task.module === "bphf" && !task.parentTaskId && (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="border-violet-200 text-violet-800 hover:bg-violet-50"
-                                aria-label={`Adicionar verificação ao plano ${task.title}`}
-                                onClick={() => openBphfAddendum(task)}
-                              >
-                                <ClipboardPlus className="mr-1 h-4 w-4" />
-                                Adenda BPHF
-                              </Button>
-                            )}
+                            {canManage &&
+                              task.module === "bphf" &&
+                              !task.parentTaskId && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="border-violet-200 text-violet-800 hover:bg-violet-50"
+                                  aria-label={`Adicionar verificação ao plano ${task.title}`}
+                                  onClick={() => openBphfAddendum(task)}
+                                >
+                                  <ClipboardPlus className="mr-1 h-4 w-4" />
+                                  Adenda BPHF
+                                </Button>
+                              )}
                             {canManage && task.status === "pending" && (
                               <>
                                 <Button
@@ -1903,34 +2346,81 @@ export default function Controls() {
 
         <Dialog
           open={Boolean(addendumTask.id)}
-          onOpenChange={nextOpen => !nextOpen && setAddendumTask({ id: 0, title: "", criteria: [] })}
+          onOpenChange={nextOpen =>
+            !nextOpen &&
+            setAddendumTask({ id: 0, title: "", criteria: [], factoryId: null })
+          }
         >
-          <DialogContent>
+          <DialogContent className="max-h-[85vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>Adicionar verificação ao plano BPHF</DialogTitle>
               <DialogDescription>
-                Crie uma adenda ao plano «{addendumTask.title}». O plano original e os registos já efetuados permanecem intactos; apenas serão acrescentadas as verificações selecionadas para a mesma fábrica e data.
+                Crie uma adenda ao plano «{addendumTask.title}». O plano
+                original e os registos já efetuados permanecem intactos; apenas
+                serão acrescentadas as verificações selecionadas para a mesma
+                fábrica e data.
               </DialogDescription>
             </DialogHeader>
             <form className="space-y-4" onSubmit={submitBphfAddendum}>
               <div className="rounded-lg border border-violet-100 bg-violet-50/60 p-3 text-sm text-violet-950">
                 <p className="font-semibold">Verificações já incluídas</p>
-                <p className="mt-1">{addendumTask.criteria.length ? addendumTask.criteria.join(" · ") : "Consultar cobertura do plano original"}</p>
+                <p className="mt-1">
+                  {alreadyIncludedBphfCriteria.length
+                    ? alreadyIncludedBphfCriteria.join(" · ")
+                    : "Consultar cobertura do plano original"}
+                </p>
               </div>
+              <PlanCatalogStatus label="BPHF" query={bphfCatalog} />
+              {!additionalBphfOptions.length &&
+                !catalogUnavailable(bphfCatalog) && (
+                  <p className="text-sm text-slate-600">
+                    Não existem verificações ativas adicionais para esta
+                    fábrica. O plano original e as adendas mantêm-se intactos.
+                  </p>
+                )}
               <fieldset className="space-y-2">
-                <legend className="text-sm font-medium">Verificações adicionais</legend>
-                {BPHF_PLAN_INSPECTIONS.map(criterion => {
-                  const alreadyIncluded = addendumTask.criteria.includes(criterion);
+                <legend className="text-sm font-medium">
+                  Verificações adicionais
+                </legend>
+                {addendumBphfOptions.map(criterion => {
+                  const alreadyIncluded =
+                    alreadyIncludedBphfCriteria.includes(criterion);
                   return (
-                    <label key={criterion} className={`flex items-start gap-3 rounded-lg border p-3 text-sm ${alreadyIncluded ? "border-slate-100 bg-slate-50 text-slate-400" : "border-slate-200 bg-white"}`}>
-                      <Checkbox checked={alreadyIncluded || addendumCriteria.includes(criterion)} disabled={alreadyIncluded} onCheckedChange={() => !alreadyIncluded && toggleAddendumCriterion(criterion)} aria-label={`Selecionar ${criterion} para a adenda`} />
-                      <span>{criterion}{alreadyIncluded ? " · já incluída" : ""}</span>
+                    <label
+                      key={criterion}
+                      className={`flex items-start gap-3 rounded-lg border p-3 text-sm ${alreadyIncluded ? "border-slate-100 bg-slate-50 text-slate-400" : "border-slate-200 bg-white"}`}
+                    >
+                      <Checkbox
+                        checked={
+                          alreadyIncluded ||
+                          selectedAddendumCriteria.includes(criterion)
+                        }
+                        disabled={alreadyIncluded}
+                        onCheckedChange={() =>
+                          !alreadyIncluded && toggleAddendumCriterion(criterion)
+                        }
+                        aria-label={`Selecionar ${criterion} para a adenda`}
+                      />
+                      <span>
+                        {criterion}
+                        {alreadyIncluded ? " · já incluída" : ""}
+                      </span>
                     </label>
                   );
                 })}
               </fieldset>
-              <Button className="w-full" type="submit" disabled={addBphfPlanAddendum.isPending || !addendumCriteria.length}>
-                {addBphfPlanAddendum.isPending ? "A publicar adenda…" : "Publicar adenda BPHF"}
+              <Button
+                className="w-full"
+                type="submit"
+                disabled={
+                  addBphfPlanAddendum.isPending ||
+                  catalogUnavailable(bphfCatalog) ||
+                  !selectedAddendumCriteria.length
+                }
+              >
+                {addBphfPlanAddendum.isPending
+                  ? "A publicar adenda…"
+                  : "Publicar adenda BPHF"}
               </Button>
             </form>
           </DialogContent>

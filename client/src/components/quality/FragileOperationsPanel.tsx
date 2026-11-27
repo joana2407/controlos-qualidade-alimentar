@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
+import { useQualityAccess } from "@/contexts/QualityAccessContext";
 import { Boxes, CalendarClock, CheckCircle2, ClipboardCheck, GitMerge, ImagePlus, MapPin, Pencil, Plus, Search, SlidersHorizontal, Trash2 } from "lucide-react";
 import React, { FormEvent, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -21,6 +22,7 @@ type FragilePoint = {
   location: string;
   factoryId: number | null;
   periodicity: Periodicity;
+  riskLevel?: RiskLevel;
   itemType: "Vidro" | "Plástico rígido" | "Outro";
   referenceImageUrl?: string | null;
   lastInspectionAt?: Date | string | null;
@@ -72,6 +74,7 @@ function delayLabel(point: FragilePoint) {
 }
 
 export function FragileOperationsPanel({ createEntry, factoryId, referenceDate, plannedTaskId, showHeader = true }: { createEntry: any; factoryId: string; referenceDate?: Date | string | null; plannedTaskId?: number | null; showHeader?: boolean }) {
+  const { canManage } = useQualityAccess();
   const utils = trpc.useUtils();
   const metadata = trpc.quality.metadata.useQuery();
   const [periodicity, setPeriodicity] = useState<"all" | Periodicity>("all");
@@ -137,7 +140,7 @@ export function FragileOperationsPanel({ createEntry, factoryId, referenceDate, 
     result[item.periodicity] += 1;
     return result;
   }, { D: 0, S: 0, Q: 0, M: 0 });
-  const selectedItem = catalog.find((item) => String(item.id) === itemId);
+  const selectedItem = pendingAll.find((item) => String(item.id) === itemId) ?? catalog.find((item) => String(item.id) === itemId);
   const inspectionHistoryInput = useMemo(() => ({ itemId: selectedItem?.id ?? 0 }), [selectedItem?.id]);
   const inspectionHistory = trpc.quality.fragileInspectionHistory.useQuery(inspectionHistoryInput, { enabled: Boolean(selectedItem && inspectionOpen) });
 
@@ -167,7 +170,7 @@ export function FragileOperationsPanel({ createEntry, factoryId, referenceDate, 
     setEditorFactoryId(nextFactoryId);
     setEditorPeriodicity(item?.periodicity ?? "M");
     setEditorType(item?.itemType ?? "Outro");
-    setRiskLevel("");
+    setRiskLevel(item?.riskLevel ?? "");
   }
 
   function openInspection(item: FragilePoint) {
@@ -228,13 +231,13 @@ export function FragileOperationsPanel({ createEntry, factoryId, referenceDate, 
     event.preventDefault();
     if (!editorFactoryId) return toast.error("Selecione a fábrica do novo ponto.");
     if (!location) return toast.error("Selecione a área do novo ponto.");
-    addItem.mutate({ name, location, factoryId: Number(editorFactoryId), periodicity: editorPeriodicity, itemType: editorType });
+    addItem.mutate({ name, location, factoryId: Number(editorFactoryId), periodicity: editorPeriodicity, itemType: editorType, riskLevel: riskLevel || undefined });
   }
   function submitEdit(event: FormEvent) {
     event.preventDefault();
     if (!editing || !editorFactoryId) return toast.error("Selecione a fábrica do ponto de controlo.");
     if (!location) return toast.error("Selecione a área do ponto de controlo.");
-    updateItem.mutate({ id: editing.id, name, location, factoryId: Number(editorFactoryId), periodicity: editorPeriodicity, itemType: editorType });
+    updateItem.mutate({ id: editing.id, name, location, factoryId: Number(editorFactoryId), periodicity: editorPeriodicity, itemType: editorType, riskLevel: riskLevel || undefined });
   }
   async function uploadReference(file?: File) {
     if (!file || !editing) return;
@@ -277,7 +280,7 @@ export function FragileOperationsPanel({ createEntry, factoryId, referenceDate, 
   return <div className="space-y-6">
     {showHeader && <header className="flex rounded-2xl bg-slate-900 px-6 py-5 text-white"><div className="flex items-center gap-3"><div className="rounded-xl bg-teal-500/15 p-3 text-teal-300"><Boxes className="h-6 w-6" /></div><div><p className="font-mono-ui text-xs uppercase tracking-[0.17em] text-teal-300">Registo operacional</p><h1 className="mt-1 text-2xl font-semibold">Quebráveis</h1></div></div></header>}
     <Card className="border-0 panel-shadow">
-      <CardHeader className="border-b border-slate-100"><div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between"><div><p className="font-mono-ui text-[11px] uppercase tracking-[0.16em] text-teal-700">Operação diária</p><CardTitle className="mt-1 flex items-center gap-2"><CalendarClock className="h-5 w-5 text-teal-700" />Inspeções pendentes</CardTitle><CardDescription className="mt-1">Pontos diários vencem em dias úteis; pontos S, Q e M são verificados à sexta-feira.</CardDescription></div><Button variant="outline" onClick={() => { setCatalogFactoryId(factoryId || "all"); setArea("all"); setCatalogSearch(""); setCatalogOpen(true); }}><SlidersHorizontal className="mr-2 h-4 w-4" />Gerir pontos</Button></div></CardHeader>
+      <CardHeader className="border-b border-slate-100"><div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between"><div><p className="font-mono-ui text-[11px] uppercase tracking-[0.16em] text-teal-700">Operação diária</p><CardTitle className="mt-1 flex items-center gap-2"><CalendarClock className="h-5 w-5 text-teal-700" />Inspeções pendentes</CardTitle><CardDescription className="mt-1">Pontos diários vencem em dias úteis; pontos S, Q e M são verificados à sexta-feira.</CardDescription></div>{canManage && <Button variant="outline" onClick={() => { setCatalogFactoryId(factoryId || "all"); setArea("all"); setCatalogSearch(""); setCatalogOpen(true); }}><SlidersHorizontal className="mr-2 h-4 w-4" />Gerir pontos</Button>}</div></CardHeader>
       <CardContent className="space-y-6 p-5">
         {!factoryId ? <div className="rounded-xl border border-dashed bg-slate-50 p-5 text-sm text-muted-foreground">Selecione uma fábrica ou linha no topo para visualizar e inspecionar os respetivos pontos de controlo.</div> : <>
           <div className="space-y-3"><div className="flex flex-wrap gap-2" aria-label="Filtro de periodicidade">{(["all", "D", "S", "Q", "M"] as const).map((code) => <Button key={code} type="button" variant={periodicity === code ? "default" : "outline"} size="sm" className="gap-2" onClick={() => setPeriodicity(code)}><span>{code === "all" ? "Todas" : `${code} · ${periodLabel[code]}`}</span><Badge variant="secondary" className="h-5 min-w-5 justify-center px-1 text-[10px]">{code === "all" ? pendingAll.length : pendingCounts[code]}</Badge></Button>)}</div><div className="flex flex-wrap items-center gap-2" aria-label="Filtro de nível de risco"><span className="mr-1 text-xs font-medium text-slate-700">Filtrar risco:</span>{riskFilterOptions.map((option) => <Button key={option.value} type="button" variant={riskFilter === option.value ? "default" : "outline"} size="sm" className={option.className} onClick={() => setRiskFilter(option.value)}>{option.label}</Button>)}</div><div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" aria-label="Código de cores do risco"><span className="font-medium text-slate-700">Código de risco:</span>{(["M", "S", "D"] as Periodicity[]).map((code) => <PeriodicityRiskBadge key={code} periodicity={code} />)}<span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-sky-800">Q · intermédia</span></div></div>

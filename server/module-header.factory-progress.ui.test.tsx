@@ -4,6 +4,8 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { defaultControlCatalog } from "./control-catalog.service";
+import type { ConfigurableControlModule, ControlCatalog } from "../shared/control-catalog";
 
 if (!HTMLElement.prototype.hasPointerCapture) HTMLElement.prototype.hasPointerCapture = () => false;
 if (!HTMLElement.prototype.setPointerCapture) HTMLElement.prototype.setPointerCapture = () => undefined;
@@ -19,13 +21,55 @@ const uploadEvidenceMutate = vi.hoisted(() => vi.fn());
 const createEntryMutateAsync = vi.hoisted(() => vi.fn());
 const bphfInspections = vi.hoisted(() => [] as Array<{ id: number; criterion: string; area: string; collaboratorName: string; result: string; completedAt: Date }>);
 
+const metadataFixture = {
+  factories: [
+    { id: 1, code: "F1_FATIADO", name: "Fábrica 1 (Fatiado)" },
+    { id: 2, code: "F2_GRANEL", name: "Fábrica 2 (granel)" },
+    { id: 3, code: "F3_SEM_GLUTEN", name: "Fábrica 3 (Sem Gluten)" },
+  ],
+  areas: [
+    { id: 1, name: "Produção", group: "bphf", factoryId: 1 },
+    { id: 4, name: "Embalagem", group: "bphf", factoryId: 1 },
+    { id: 5, name: "Limpeza", group: "bphf", factoryId: 1 },
+    { id: 2, name: "Produção", group: "bphf", factoryId: 2 },
+    { id: 3, name: "Produção", group: "bphf", factoryId: 3 },
+    { id: 11, name: "Linha 1", group: "metal", factoryId: 1 },
+    { id: 12, name: "Linha 2", group: "metal", factoryId: 1 },
+  ],
+};
+const catalogFixtures = new Map<ConfigurableControlModule, ControlCatalog>();
+function catalogFixture(module: ConfigurableControlModule) {
+  const cached = catalogFixtures.get(module);
+  if (cached) return cached;
+  const catalog = defaultControlCatalog(module);
+  if (module === "bphf" || module === "metal_detectors") {
+    catalog.areas = metadataFixture.areas
+      .filter(area => area.group === (module === "bphf" ? "bphf" : "metal"))
+      .map(area => ({ id: String(area.id), name: area.name, factoryIds: [area.factoryId], active: true }));
+    catalog.points = module === "bphf"
+      ? catalog.points.map(point => ({
+          ...point,
+          areaIds: catalog.areas.filter(area => area.factoryIds.some(id => point.factoryIds.includes(id))).map(area => area.id),
+        }))
+      : catalog.areas.map(area => ({
+          id: area.id, label: area.name, section: "Detetores de metais",
+          factoryIds: area.factoryIds, areaIds: [area.id], active: area.active,
+        }));
+  }
+  catalogFixtures.set(module, catalog);
+  return catalog;
+}
+
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     useUtils: () => ({ quality: { dashboard: { invalidate: vi.fn() }, reports: { invalidate: vi.fn() }, listNcs: { invalidate: vi.fn() }, fragilePending: { invalidate: vi.fn() }, dailyControlResults: { invalidate: vi.fn() }, listBphfInspectionEmployees: { invalidate: vi.fn() }, listBphfCollaboratorInspections: { invalidate: vi.fn() } } }),
+    controlConfiguration: {
+      catalog: { useQuery: ({ module }: { module: ConfigurableControlModule }) => ({ data: catalogFixture(module), isLoading: false, isError: false, refetch: vi.fn() }) },
+    },
     quality: {
-      metadata: { useQuery: () => ({ data: { factories: [{ id: 1, code: "F1_FATIADO", name: "Fábrica 1 (Fatiado)" }, { id: 2, code: "F2_GRANEL", name: "Fábrica 2 (granel)" }, { id: 3, code: "F3_SEM_GLUTEN", name: "Fábrica 3 (Sem Gluten)" }], areas: [{ id: 1, name: "Produção", group: "bphf", factoryId: 1 }, { id: 4, name: "Embalagem", group: "bphf", factoryId: 1 }, { id: 5, name: "Limpeza", group: "bphf", factoryId: 1 }, { id: 2, name: "Produção", group: "bphf", factoryId: 2 }, { id: 3, name: "Produção", group: "bphf", factoryId: 3 }, { id: 11, name: "Linha 1", group: "metal", factoryId: 1 }, { id: 12, name: "Linha 2", group: "metal", factoryId: 1 }] } }) },
+      metadata: { useQuery: () => ({ data: metadataFixture }) },
       dashboard: { useQuery: (input: unknown) => { dashboardInputs.push(input); return { isLoading: false, data: { moduleProgress: { bphf: { expected: 3, completed: 1, registeredToday: 1, pending: ["Plano do Dia — bphf"], percentage: 33.3 }, metal_detectors: { expected: 2, completed: 1, registeredToday: 1, pending: ["Plano do Dia — metal_detectors"], percentage: 50 } }, moduleProgressByFactory: { bphf: [{ factoryId: 1, expected: 1, completed: 0, registeredToday: 0, percentage: 0 }, { factoryId: 2, expected: 1, completed: 1, registeredToday: 1, percentage: 100 }, { factoryId: 3, expected: 1, completed: 0, registeredToday: 0, percentage: 0 }], metal_detectors: [{ factoryId: 1, expected: 2, completed: 1, registeredToday: 1, percentage: 50 }] } } }; } },
-      dailyControlResults: { useQuery: (input: unknown) => { dailyResultsInputs.push(input); const module = (input as { module?: string }).module; const entries = module === "metal_detectors" ? [{ id: 91, title: "Detetor de metais — Linha 1 · Produto de teste", area: "Linha 1", result: "C", notes: null, payload: {}, completedAt: new Date("2026-08-20T11:30:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }] : module === "sensory" ? [{ id: 90, title: "Controlo sensorial — Broa da serra", area: "Controlo sensorial", result: "C", notes: null, payload: { product: "Broa da serra", lot: "L1", validity: "2026-08-28" }, completedAt: new Date("2026-08-20T11:30:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }, { id: 92, title: "Controlo sensorial — Pão integral", area: "Controlo sensorial", result: "NC", notes: "Aspeto a rever.", payload: { product: "Pão integral", lot: "L2", validity: "2026-08-28" }, completedAt: new Date("2026-08-20T12:15:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }] : module === "suggestion_boxes" ? [{ id: 93, title: "Caixa de sugestões — Caixa escritório", area: "Caixa escritório", result: "C", notes: "Sem sugestões pendentes.", payload: { count: 0, triage: "Triada" }, completedAt: new Date("2026-08-20T11:30:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }] : [{ id: 90, title: "Higienização das mãos dos manipuladores", area: "Produção", result: "C", notes: "Sem desvios observados.", payload: { collaboratorName: "Colaborador de teste" }, completedAt: new Date("2026-08-20T11:30:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }]; return { isLoading: false, data: { entries } }; } },
+      dailyControlResults: { useQuery: (input: unknown) => { dailyResultsInputs.push(input); const module = (input as { module?: string }).module; const entries = module === "metal_detectors" ? [{ id: 91, title: "Detetor de metais — Linha 1 · Produto de teste", area: "Linha 1", result: "C", notes: null, payload: {}, completedAt: new Date("2026-08-20T11:30:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }] : module === "sensory" ? [{ id: 90, title: "Controlo sensorial — Broa da serra", area: "Controlo sensorial", result: "C", notes: null, payload: { product: "Broa da serra", lot: "L1", validity: "2026-08-28" }, completedAt: new Date("2026-08-20T11:30:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }, { id: 92, title: "Controlo sensorial — Pão integral", area: "Controlo sensorial", result: "NC", notes: "Aspeto a rever.", payload: { product: "Pão integral", lot: "L2", validity: "2026-08-28" }, completedAt: new Date("2026-08-20T12:15:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }] : module === "suggestion_boxes" ? [{ id: 93, title: "Caixa de sugestões — Caixa escritório", area: "Caixa escritório", result: "C", notes: "Sem sugestões pendentes.", payload: { count: 0, triage: "Triada", plannedTaskId: 51 }, completedAt: new Date("2026-08-20T11:30:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }] : [{ id: 90, title: "Higienização das mãos dos manipuladores", area: "Produção", result: "C", notes: "Sem desvios observados.", payload: { collaboratorName: "Colaborador de teste" }, completedAt: new Date("2026-08-20T11:30:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }]; return { isLoading: false, data: { entries } }; } },
       temperatureHistory: { useQuery: () => ({ isLoading: false, data: [{ entryId: 201, equipmentId: "f1-freezer-1", name: "Equipamento de congelação 1", area: "Área da Qualidade", temperature: -19, result: "C", notes: "Leitura estável.", completedAt: new Date("2026-08-20T14:35:00"), registeredByName: "Sabrina Esteves", registeredByTitle: "Tec. Qualidade" }] }) },
       pendingControlTasks: { useQuery: () => ({ isLoading: false, data: [{ id: 72, dueAt: new Date("2026-08-18T12:00:00"), responsible: "Ana", factoryId: 1 }] }) },
       controlAuthorization: { useQuery: (input: unknown) => { authorizationInputs.push(input); return { isLoading: false, data: authorizationState }; } },

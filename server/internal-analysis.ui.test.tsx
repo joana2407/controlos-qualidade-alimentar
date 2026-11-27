@@ -2,10 +2,16 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { defaultControlCatalog } from "./control-catalog.service";
+
+const analysisCatalog = defaultControlCatalog("internal_analysis");
 
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     useUtils: () => ({ quality: { reports: { invalidate: vi.fn() } } }),
+    controlConfiguration: {
+      catalog: { useQuery: () => ({ data: analysisCatalog, isLoading: false, isError: false, refetch: vi.fn() }) },
+    },
     quality: {
       uploadInternalAnalysisPhoto: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
     },

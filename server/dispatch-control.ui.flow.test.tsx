@@ -3,11 +3,16 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { calculateDispatchConformity } from "../server/quality.logic";
+import { defaultControlCatalog } from "./control-catalog.service";
 
+const dispatchCatalog = defaultControlCatalog("dispatch_control");
 const mutate = vi.fn();
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     useUtils: () => ({ quality: { dashboard: { invalidate: vi.fn() }, reports: { invalidate: vi.fn() }, listNcs: { invalidate: vi.fn() } } }),
+    controlConfiguration: {
+      catalog: { useQuery: () => ({ data: dispatchCatalog, isLoading: false, isError: false, refetch: vi.fn() }) },
+    },
     quality: {
       calculateDispatchConformity: { useQuery: (input: Parameters<typeof calculateDispatchConformity>[0]) => ({ data: calculateDispatchConformity(input) }) },
       listDispatchOrders: { useQuery: () => ({ isLoading: false, data: [] }) },

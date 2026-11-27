@@ -733,7 +733,7 @@ export function weeklyChecklistEntryFields(item: { id: string; section: string; 
   return {
     title: item.label.length <= 180
       ? item.label
-      : `Controlo Semanal · ${item.id} — ${item.section}`,
+      : `Controlo Semanal · ${item.id} — ${item.section}`.slice(0, 180),
     weeklyChecklistLabel: item.label,
   };
 }
@@ -746,12 +746,13 @@ export function weeklyChecklistAreaProgress(
   factoryId: number,
   expectedSlots: Iterable<string>,
   completedSlots: Iterable<string>,
+  items?: Array<{ id: string; areas: string[] }>,
 ): Array<{ area: string; total: number; completed: number; done: boolean }> {
   const expected = new Set(expectedSlots);
   const completed = new Set(completedSlots);
   const areas = new Map<string, { area: string; total: number; completed: number }>();
 
-  for (const item of weeklyChecklistItemsForFactory(factoryId)) {
+  for (const item of items ?? weeklyChecklistItemsForFactory(factoryId)) {
     for (const area of item.areas) {
       // Registar todas as áreas primeiro mantém a ordem do catálogo mesmo
       // quando o snapshot só inclui um ponto posterior dessa área.
@@ -781,8 +782,9 @@ export function weeklyChecklistAreaCounts(
   factoryId: number,
   expectedSlots: Iterable<string>,
   completedSlots: Iterable<string>,
+  items?: Array<{ id: string; areas: string[] }>,
 ): { total: number; completed: number; pending: number } {
-  const progress = weeklyChecklistAreaProgress(factoryId, expectedSlots, completedSlots);
+  const progress = weeklyChecklistAreaProgress(factoryId, expectedSlots, completedSlots, items);
   const completed = progress.filter(area => area.done).length;
   return { total: progress.length, completed, pending: progress.length - completed };
 }

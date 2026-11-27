@@ -12,6 +12,7 @@ import { QUALITY_EXTERNAL_PANEL_KEYS, QUALITY_EXTERNAL_PANEL_OPTIONS, QUALITY_PA
 import { ArchiveX, GitMerge, KeyRound, LockKeyhole, Pencil, Plus, Settings2, ShieldCheck, Trash2, UserCog, UsersRound } from "lucide-react";
 import { FormEvent, useState } from "react";
 import { toast } from "sonner";
+import ControlConfigurationPanel from "@/components/quality/ControlConfigurationPanel";
 
 type ProfileRole = "technician" | "manager" | "viewer";
 type PanelAccessKey = QualityPanelKey | QualityExternalPanelKey;
@@ -48,10 +49,10 @@ export default function Configuration() {
 
   if (!canManage) return <div className="app-grid min-h-full -m-4 p-4 md:-m-6 md:p-6"><section className="mx-auto max-w-6xl"><header><p className="font-mono-ui text-xs uppercase tracking-[0.18em] text-teal-700">Governação operacional</p><h1 className="mt-2 text-3xl font-semibold tracking-tight">Configuração</h1></header><Card className="mt-6 border-0 panel-shadow"><CardContent className="flex min-h-64 flex-col items-center justify-center p-8 text-center"><div className="rounded-2xl bg-slate-100 p-4"><LockKeyhole className="h-7 w-7 text-slate-600" /></div><p className="mt-4 font-semibold">Área reservada à Responsável de Qualidade</p><p className="mt-2 max-w-md text-sm text-muted-foreground">A gestão de utilizadores, PINs e autorizações requer o perfil operacional de Responsável de Qualidade.</p></CardContent></Card></section></div>;
 
-  return <div className="app-grid min-h-full -m-4 p-4 md:-m-6 md:p-6"><section className="mx-auto max-w-6xl space-y-6"><header><p className="font-mono-ui text-xs uppercase tracking-[0.18em] text-teal-700">Governação operacional</p><h1 className="mt-2 text-3xl font-semibold tracking-tight">Configuração</h1><p className="mt-1 max-w-3xl text-sm text-muted-foreground">Gira os perfis operacionais, os PINs de acesso e os painéis disponíveis para cada elemento da equipa.</p></header>
+  return <div className="app-grid min-h-full -m-4 p-4 md:-m-6 md:p-6"><section className="mx-auto max-w-6xl space-y-6"><header><p className="font-mono-ui text-xs uppercase tracking-[0.18em] text-teal-700">Governação operacional</p><h1 className="mt-2 text-3xl font-semibold tracking-tight">Configuração</h1><p className="mt-1 max-w-3xl text-sm text-muted-foreground">Configure os controlos, as áreas e os pontos de verificação e gira os acessos da equipa.</p></header>
+    <ControlConfigurationPanel />
     <TeamAccessSettings profiles={access.data?.profiles ?? []} activeProfileId={access.data?.activeProfile?.id ?? null} />
     <IncidenceThemeSettings />
-    <Card className="border-0 panel-shadow"><CardHeader><CardTitle className="flex items-center gap-2"><Settings2 className="h-5 w-5 text-teal-700" />Configuração operacional organizada</CardTitle><CardDescription>A criação e manutenção de áreas, pontos, linhas, planos e itens de checklist é efetuada diretamente no módulo a que pertence, evitando alterações acidentais na configuração geral.</CardDescription></CardHeader></Card>
   </section></div>;
 }
 

@@ -1,0 +1,1 @@
+ALTER TABLE `dispatch_orders` MODIFY COLUMN `dispatch_order_profile` varchar(100) NOT NULL;

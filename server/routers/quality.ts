@@ -81,6 +81,19 @@ import { QUALITY_EXTERNAL_PANEL_KEYS, QUALITY_PANEL_KEYS, isQualityExternalPanel
 import { lisbonCalendarDateToUtc, lisbonDateInputValue, lisbonDayBoundsUtc } from "../../shared/lisbon-time";
 import { weeklyChecklistAreaCounts, weeklyChecklistItemsForFactory } from "../../shared/weekly-checklist";
 import { createControlEntryInput } from "../control-entry.input";
+import { fragileInspectionCycleAt } from "../../shared/fragile-cycle";
+import { normalizeCatalogEntry } from "../control-catalog.entry-validation";
+import { getControlCatalog, loadControlCatalogs } from "../control-catalog.service";
+import { catalogueForTask, catalogAreasForFactory, catalogPointsForFactory, type ControlCatalog } from "../../shared/control-catalog";
+import { weeklyChecklistEntryFields } from "../../shared/weekly-checklist";
+
+async function freezeTaskCatalogs(db: any, module: ControlCatalog["module"]) {
+  const tasks = await db.select().from(controlTasks).where(eq(controlTasks.module, module));
+  const ids = tasks.filter((task: any) => task.module === module && task.area === "Plano do Dia" && task.status !== "cancelled" && !task.catalogSnapshot).map((task: any) => task.id);
+  if (!ids.length) return;
+  const catalog = await getControlCatalog(db, module);
+  await db.update(controlTasks).set({ catalogSnapshot: catalog }).where(inArray(controlTasks.id, ids));
+}
 
 const qualityModuleSchema = z.enum(qualityModuleValues);
 const resultSchema = z.enum(resultValues);
@@ -827,8 +840,8 @@ function entryOperationalDate(entry: { completedAt: Date; payload?: unknown }) {
  * Data do calendário em que o ponto de Quebráveis foi efetivamente verificado.
  *
  * `plannedDate` identifica a tarefa a que o registo pertence; já
- * `actualVerificationDate` é a fonte correta para calcular o próximo ciclo,
- * sobretudo quando o registo foi lançado retroativamente.
+ * `actualVerificationDate` preserva a data real no histórico. O próximo ciclo
+ * usa separadamente fragileInspectionCycleAt, ancorado à data planeada.
  */
 function fragileInspectionOperationalDate(entry: {
   completedAt: Date;
@@ -1067,9 +1080,9 @@ export function coverageEntriesForPlannedTask<T extends {
   });
 }
 
-function weeklyChecklistSlots(factoryId: number | null) {
+function weeklyChecklistSlots(factoryId: number | null, catalog?: ControlCatalog | null) {
   if (!factoryId) return [];
-  return weeklyChecklistItemsForFactory(factoryId).flatMap(item =>
+  return (catalog ? catalogPointsForFactory(catalog, factoryId) : weeklyChecklistItemsForFactory(factoryId)).flatMap(item =>
     item.areas.map(area => coverageSlot("weekly", item.id, area))
   );
 }
@@ -1207,8 +1220,9 @@ function expectedMetalDetectorLines(
         area.active === "true"
     )
     .map(area => area.name);
+  // Uma seleção já publicada não é reduzida quando uma linha é desativada.
   return Array.isArray(task.metalDetectorLines)
-    ? configuredLines.filter(line => task.metalDetectorLines!.includes(line))
+    ? Array.from(new Set(task.metalDetectorLines))
     : configuredLines;
 }
 
@@ -1255,6 +1269,7 @@ function temperatureControlsTaskComplete(
   task: {
     factoryId: number | null;
     temperatureEquipmentIds?: string[] | null;
+    catalogSnapshot?: ControlCatalog | null;
   },
   entries: Array<{ payload?: unknown }>
 ) {
@@ -1313,7 +1328,7 @@ function bphfTaskComplete(
 ) {
   const expectedAreas = expectedBphfAreas(task, areaCatalog);
   const expectedCriteria = Array.isArray(task.bphfCriteria)
-    ? BPHF_CRITERIA.filter(criterion => task.bphfCriteria!.includes(criterion))
+    ? Array.from(new Set(task.bphfCriteria))
     : BPHF_CRITERIA;
   if (!expectedCriteria.length) return false;
   const completedSlots = completedCoverageSlots("bphf", entries);
@@ -1432,12 +1447,14 @@ function fragileItemsTaskComplete(
       entry =>
         entry.module === "fragile_items" &&
         entry.factoryId === task.factoryId &&
-        fragileInspectionOperationalDate(entry) < dueDateKey
+        !isDeletedControlEntry(entry) &&
+        localDateKey(fragileInspectionCycleAt(entry)) < dueDateKey
     )
     .forEach(entry => {
       const itemId = entryPayload(entry).fragileItemId;
-      if (typeof itemId === "number" && !lastInspectionsBeforePlan.has(itemId))
-        lastInspectionsBeforePlan.set(itemId, fragileInspectionAt(entry));
+      const cycleAt = fragileInspectionCycleAt(entry);
+      if (typeof itemId === "number" && (!lastInspectionsBeforePlan.has(itemId) || cycleAt > lastInspectionsBeforePlan.get(itemId)!))
+        lastInspectionsBeforePlan.set(itemId, cycleAt);
     });
   const expectedItemIds = items
     .filter(
@@ -1471,6 +1488,7 @@ export function buildPlannedCoverage(
     bphfCriteria?: string[] | null;
     metalDetectorLines?: string[] | null;
     temperatureEquipmentIds?: string[] | null;
+    catalogSnapshot?: ControlCatalog | null;
   },
   entries: Array<{
     area: string;
@@ -1500,9 +1518,24 @@ export function buildPlannedCoverage(
     status: string;
   }>
 ) {
+  const catalog = task.catalogSnapshot;
+  if (catalog && catalog.module === task.module && task.module !== "fragile_items") {
+    const points = catalogPointsForFactory(catalog, task.factoryId ?? 0);
+    if (task.module === "bphf") {
+      const criteria = points.filter(point => !Array.isArray(task.bphfCriteria) || task.bphfCriteria.includes(point.label));
+      return criteria.flatMap(point => point.areas.map(area => coverageSlot("bphf", area, point.label)));
+    }
+    if (task.module === "metal_detectors") return points.filter(point => !Array.isArray(task.metalDetectorLines) || task.metalDetectorLines.includes(point.label)).map(point => coverageSlot("metal", point.label));
+    if (task.module === "temperature_controls") return points.filter(point => !Array.isArray(task.temperatureEquipmentIds) || task.temperatureEquipmentIds.includes(point.id)).map(point => coverageSlot("temperature", point.id));
+    if (task.module === "suggestion_boxes") return points.map(point => coverageSlot("suggestion", point.label));
+    if (task.module === "weekly_checklist") return weeklyChecklistSlots(task.factoryId, catalog);
+    if (task.module === "monthly_checklist") return points.flatMap(point => point.areas.map(area => coverageSlot("monthly", Number(point.id), area)));
+    if (task.module === "food_defense") return points.map(point => coverageSlot("food_defense", point.id));
+    return [coverageSlot("submission")];
+  }
   if (task.module === "bphf") {
     const criteria = Array.isArray(task.bphfCriteria)
-      ? BPHF_CRITERIA.filter(criterion => task.bphfCriteria!.includes(criterion))
+      ? Array.from(new Set(task.bphfCriteria))
       : BPHF_CRITERIA;
     return expectedBphfAreas(task, areaCatalog).flatMap(area =>
       criteria.map(criterion => coverageSlot("bphf", area, criterion))
@@ -1568,12 +1601,13 @@ export function buildPlannedCoverage(
           !isDeletedControlEntry(entry) &&
           entry.module === "fragile_items" &&
           entry.factoryId === task.factoryId &&
-          fragileInspectionOperationalDate(entry) < dueDateKey
+          localDateKey(fragileInspectionCycleAt(entry)) < dueDateKey
       )
       .forEach(entry => {
         const itemId = entryPayload(entry).fragileItemId;
-        if (typeof itemId === "number" && !lastInspectionsBeforePlan.has(itemId))
-          lastInspectionsBeforePlan.set(itemId, fragileInspectionAt(entry));
+        const cycleAt = fragileInspectionCycleAt(entry);
+        if (typeof itemId === "number" && (!lastInspectionsBeforePlan.has(itemId) || cycleAt > lastInspectionsBeforePlan.get(itemId)!))
+          lastInspectionsBeforePlan.set(itemId, cycleAt);
       });
     return fragileCatalog
       .filter(
@@ -1601,6 +1635,7 @@ export function isHistoricalPlanTaskSatisfied(
     metalDetectorLines?: string[] | null;
     temperatureEquipmentIds?: string[] | null;
     plannedCoverage?: string[] | null;
+    catalogSnapshot?: ControlCatalog | null;
     area?: string;
     sourceEntryId?: number | null;
   },
@@ -1636,9 +1671,9 @@ export function isHistoricalPlanTaskSatisfied(
   }> = []
 ) {
   const taskEntries = coverageEntriesForPlannedTask(entries, task);
-  if (Array.isArray(task.plannedCoverage) && task.plannedCoverage.length) {
+  if (Array.isArray(task.plannedCoverage) && (task.plannedCoverage.length || task.catalogSnapshot)) {
     const completedSlots = completedCoverageSlots(task.module, taskEntries);
-    const applicableCoverage = task.module === "fragile_items"
+    const applicableCoverage = task.module === "fragile_items" && !task.catalogSnapshot
       ? task.plannedCoverage.filter(slot => {
           try {
             const parsed = JSON.parse(slot);
@@ -1666,7 +1701,7 @@ export function isHistoricalPlanTaskSatisfied(
       monthlyAreaRows
     );
   if (task.module === "weekly_checklist") {
-    const expected = new Set(weeklyChecklistSlots(task.factoryId));
+    const expected = new Set(weeklyChecklistSlots(task.factoryId, task.catalogSnapshot));
     const completed = completedCoverageSlots("weekly_checklist", taskEntries);
     return expected.size > 0 && Array.from(expected).every(slot => completed.has(slot));
   }
@@ -1715,6 +1750,7 @@ function isPlanTaskResolved(
     metalDetectorLines?: string[] | null;
     temperatureEquipmentIds?: string[] | null;
     plannedCoverage?: string[] | null;
+    catalogSnapshot?: ControlCatalog | null;
   },
   entries: Parameters<typeof isHistoricalPlanTaskSatisfied>[1],
   areaCatalog: Parameters<typeof isHistoricalPlanTaskSatisfied>[2],
@@ -1789,9 +1825,9 @@ async function buildQualityManagerAiBriefing(
   const selectedDate = focus.operationalDate ?? now;
   const selectedKey = localDateKey(selectedDate);
   const factoryNames = new Map(factoryCatalog.map(factory => [factory.id, factory.name]));
-  const activeTasks = tasks.filter(
+  const activeTasks = coalesceMonthlyCycleTasks(tasks.filter(
     task => isBusinessDay(task.dueAt) && task.status !== "cancelled"
-  );
+  ), task => buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog));
   const operationalTasks = activeTasks.filter(task => !task.sourceEntryId);
   const pendingFollowUpTasks = activeTasks.filter(
     task => Boolean(task.sourceEntryId) && task.status !== "completed"
@@ -1832,12 +1868,16 @@ async function buildQualityManagerAiBriefing(
     };
   };
   const overdueTasks = pendingTasks
-    .filter(task => task.dueAt < todayStart)
+    .filter(task => task.module === "monthly_checklist"
+      ? localDateKey(task.dueAt).slice(0, 7) < todayKey.slice(0, 7)
+      : task.dueAt < todayStart)
     .sort((left, right) => left.dueAt.getTime() - right.dueAt.getTime())
     .slice(0, 8)
     .map(taskSummary);
   const todayTasks = pendingTasks
-    .filter(task => task.dueAt >= todayStart && task.dueAt < todayEnd)
+    .filter(task => task.module === "monthly_checklist"
+      ? localDateKey(task.dueAt).slice(0, 7) === todayKey.slice(0, 7)
+      : task.dueAt >= todayStart && task.dueAt < todayEnd)
     .sort((left, right) => left.dueAt.getTime() - right.dueAt.getTime())
     .slice(0, 8)
     .map(taskSummary);
@@ -2051,7 +2091,12 @@ async function assessControlAuthorization(
     input.module === "suggestion_boxes" ||
     input.module === "metal_detectors" ||
     input.module === "dispatch_control";
-  const eligibleTasks = tasks.filter((item: any) => {
+  const canonicalTasks = coalesceMonthlyCycleTasks(tasks, (task: any) => buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog));
+  const explicitOriginalTask = input.plannedTaskId ? tasks.find((task: any) => task.id === input.plannedTaskId) : null;
+  const explicitCycleId = explicitOriginalTask?.module === "monthly_checklist" && !explicitOriginalTask.sourceEntryId
+    ? canonicalTasks.find((task: any) => task.module === "monthly_checklist" && task.area === "Plano do Dia" && task.factoryId === explicitOriginalTask.factoryId && localDateKey(new Date(task.dueAt)).slice(0, 7) === localDateKey(new Date(explicitOriginalTask.dueAt)).slice(0, 7))?.id
+    : input.plannedTaskId;
+  const eligibleTasks = canonicalTasks.filter((item: any) => {
     const isCurrentDay = localDateKey(new Date(item.dueAt)) === today;
     const plannedCoverageSatisfied =
       item.status !== "cancelled" &&
@@ -2113,22 +2158,24 @@ async function assessControlAuthorization(
   const matchingTasks = input.plannedTaskId
     ? eligibleTasks.filter(
         (item: any) =>
-          item.id === input.plannedTaskId &&
+          item.id === explicitCycleId &&
           (!input.plannedDate ||
-            localDateKey(new Date(item.dueAt)) ===
-              localDateKey(input.plannedDate))
+            (input.module === "monthly_checklist" && !item.sourceEntryId
+              ? localDateKey(new Date(item.dueAt)).slice(0, 7) === localDateKey(input.plannedDate).slice(0, 7)
+              : localDateKey(new Date(item.dueAt)) === localDateKey(input.plannedDate)))
       )
     : input.plannedDate
       ? eligibleTasks.filter(
           (item: any) =>
-            localDateKey(new Date(item.dueAt)) ===
-            localDateKey(input.plannedDate!)
+            (input.module === "monthly_checklist" && !item.sourceEntryId
+              ? localDateKey(new Date(item.dueAt)).slice(0, 7) === localDateKey(input.plannedDate!).slice(0, 7)
+              : localDateKey(new Date(item.dueAt)) === localDateKey(input.plannedDate!))
         )
       : eligibleTasks.filter(
           (item: any) => localDateKey(new Date(item.dueAt)) <= today
         );
   const task = input.plannedTaskId
-    ? matchingTasks.find((item: any) => item.id === input.plannedTaskId)
+    ? matchingTasks.find((item: any) => item.id === explicitCycleId)
     : [...matchingTasks].sort(
         (left: any, right: any) =>
           Number(localDateKey(new Date(right.dueAt)) === today) -
@@ -2156,7 +2203,9 @@ async function assessControlAuthorization(
       isPreviousPending: false,
       isFuturePlanned: false,
     };
-  const isPreviousPending = localDateKey(new Date(task.dueAt)) < today;
+  const isPreviousPending = task.module === "monthly_checklist" && !task.sourceEntryId
+    ? localDateKey(new Date(task.dueAt)).slice(0, 7) < today.slice(0, 7)
+    : localDateKey(new Date(task.dueAt)) < today;
   const isFuturePlanned = localDateKey(new Date(task.dueAt)) > today;
   const plannedDate = new Date(task.dueAt).toLocaleDateString("pt-PT");
   const reason = isPreviousPending
@@ -2169,30 +2218,32 @@ async function assessControlAuthorization(
   const relatedBphfTasks =
     task.module === "bphf"
       ? (() => {
-          const rootTaskId = task.parentTaskId ?? task.id;
-          const rootTask = tasks.find((item: any) => item.id === rootTaskId) ?? task;
-          const dueDate = localDateKey(new Date(rootTask.dueAt));
-          return tasks.filter(
-            (item: any) =>
-              item.module === "bphf" &&
-              item.area === "Plano do Dia" &&
-              item.factoryId === rootTask.factoryId &&
-              localDateKey(new Date(item.dueAt)) === dueDate &&
-              (item.id === rootTask.id || item.parentTaskId === rootTask.id) &&
-              item.status !== "cancelled"
+          const sameScope = tasks.filter((item: any) =>
+            item.module === "bphf" && item.area === "Plano do Dia" &&
+            item.factoryId === task.factoryId && item.status !== "cancelled" &&
+            localDateKey(new Date(item.dueAt)) === localDateKey(new Date(task.dueAt))
           );
+          const byId = new Map(sameScope.map((item: any) => [item.id, item]));
+          const rootId = (item: any): number | null => {
+            const seen = new Set<number>();
+            while (item) {
+              if (seen.has(item.id)) return null;
+              seen.add(item.id);
+              if (!item.parentTaskId) return item.id;
+              item = byId.get(item.parentTaskId);
+            }
+            return null;
+          };
+          const rootTaskId = rootId(task);
+          return rootTaskId === null ? [] : sameScope.filter((item: any) => rootId(item) === rootTaskId);
         })()
       : [];
   const bphfCriteria = relatedBphfTasks.length
-    ? BPHF_CRITERIA.filter(criterion =>
-        relatedBphfTasks.some((item: any) =>
-          Array.isArray(item.bphfCriteria) && item.bphfCriteria.includes(criterion)
-        )
-      )
+    ? Array.from(new Set<string>(relatedBphfTasks.flatMap((item: any) => Array.isArray(item.bphfCriteria) ? item.bphfCriteria : BPHF_CRITERIA)))
     : task.bphfCriteria ?? null;
   const bphfCriterionTaskIds = Object.fromEntries(
     relatedBphfTasks.flatMap((item: any) =>
-      (Array.isArray(item.bphfCriteria) ? item.bphfCriteria : []).map(
+      (Array.isArray(item.bphfCriteria) ? item.bphfCriteria : BPHF_CRITERIA).map(
         (criterion: string) => [criterion, item.id]
       )
     )
@@ -3478,8 +3529,10 @@ export const qualityRouter = router({
       const completedToday = scopedEntries.filter(
         entry => entryOperationalDate(entry) === localDateKey(operationalDate)
       );
-      const todayTasks = businessTasks.filter(
-        task => task.dueAt >= start && task.dueAt < end
+      const todayTasks = coalesceMonthlyCycleTasks(businessTasks, task => buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog)).filter(
+        task => task.module === "monthly_checklist" && task.area === "Plano do Dia" && !task.sourceEntryId
+          ? localDateKey(new Date(task.dueAt)).slice(0, 7) === localDateKey(operationalDate).slice(0, 7)
+          : task.dueAt >= start && task.dueAt < end
       );
       const plannedControls = todayTasks.filter(
         task => task.area === "Plano do Dia"
@@ -3524,8 +3577,8 @@ export const qualityRouter = router({
               ? (payload as { fragileItemId?: unknown }).fragileItemId
               : null;
           if (typeof fragileItemId === "number" && !isDeletedControlEntry(entry)) {
-            const inspectionDate = fragileInspectionOperationalDate(entry);
-            const inspectionAt = fragileInspectionAt(entry);
+            const inspectionAt = fragileInspectionCycleAt(entry);
+            const inspectionDate = localDateKey(inspectionAt);
             const latestInspection = lastFragileInspections.get(fragileItemId);
             if (!latestInspection || inspectionAt > latestInspection)
               lastFragileInspections.set(fragileItemId, inspectionAt);
@@ -3570,9 +3623,11 @@ export const qualityRouter = router({
                 ? [`${missingSlots.length} ponto(s) da checklist Food Defense`]
                 : [],
             };
+          const snapshotPoints = task.catalogSnapshot ? catalogPointsForFactory(task.catalogSnapshot, task.factoryId ?? 0) : [];
+          const snapshotPointById = new Map(snapshotPoints.map(point => [point.id, point]));
           const itemById = new Map(monthlyItems.map(item => [item.id, item]));
           const weeklyItemById = new Map(
-            weeklyChecklistItemsForFactory(task.factoryId ?? 0).map(item => [
+            (task.catalogSnapshot?.module === "weekly_checklist" ? snapshotPoints : weeklyChecklistItemsForFactory(task.factoryId ?? 0)).map(item => [
               item.id,
               item,
             ])
@@ -3595,15 +3650,15 @@ export const qualityRouter = router({
             if (type === "bphf") return `${first} · ${second}`;
             if (type === "metal" || type === "suggestion") return String(first);
             if (type === "temperature")
-              return equipmentNameById[String(first)] ?? String(first);
+              return snapshotPointById.get(String(first))?.label ?? equipmentNameById[String(first)] ?? String(first);
             if (type === "monthly")
-              return `${itemById.get(Number(first))?.label ?? "Ponto da checklist"} · ${second}`;
+              return `${snapshotPointById.get(String(first))?.label ?? itemById.get(Number(first))?.label ?? "Ponto da checklist"} · ${second}`;
             if (type === "weekly") {
               const item = weeklyItemById.get(String(first));
               return `${item?.label ?? `Ponto semanal ${String(first)}`} · ${second}`;
             }
             if (type === "fragile")
-              return fragileById.get(Number(first))?.name ?? `Ponto de Quebráveis ${first}`;
+              return snapshotPointById.get(String(first))?.label ?? fragileById.get(Number(first))?.name ?? `Ponto de Quebráveis ${first}`;
             return "Registo mínimo do controlo";
           });
           return { count: missingSlots.length, labels };
@@ -4030,6 +4085,25 @@ export const qualityRouter = router({
                   });
               });
               completed = completedCriterionIds.size;
+            }
+            // A partir da configuração versionada, todos os painéis contam os
+            // mesmos slots publicados, incluindo pontos entretanto desativados.
+            if (factoryControls.some(task => task.catalogSnapshot) && !oneSubmissionPlanModules.has(module)) {
+              const expectedSlots = new Set(factoryControls.flatMap(task => Array.isArray(task.plannedCoverage) ? task.plannedCoverage : buildPlannedCoverage(task, entries, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog)));
+              const completedSlots = completedCoverageSlots(module, entries.filter(entry => factoryControls.some(task => coverageEntriesForPlannedTask([entry], task).length > 0)));
+              expected = expectedSlots.size;
+              completed = Array.from(expectedSlots).filter(slot => completedSlots.has(slot)).length;
+              if (module === "weekly_checklist") {
+                const points = new Map<string, {id: string; areas: string[]}>();
+                factoryControls.forEach(task => {
+                  const definitions = task.catalogSnapshot ? catalogPointsForFactory(task.catalogSnapshot, factory.id) : weeklyChecklistItemsForFactory(factory.id);
+                  definitions.forEach(point => {
+                    const previous = points.get(point.id);
+                    points.set(point.id, {id: point.id, areas: Array.from(new Set([...(previous?.areas ?? []), ...point.areas]))});
+                  });
+                });
+                weeklyAreaCounts = weeklyChecklistAreaCounts(factory.id, expectedSlots, completedSlots, Array.from(points.values()));
+              }
             }
             const reconciled = reconcileFactoryCompletion(
               expected,
@@ -4792,7 +4866,7 @@ export const qualityRouter = router({
           factoryIds: z.array(z.number().int()).min(1).max(10),
           assigneeProfileIds: z.array(z.number().int()).min(1).max(10),
           modules: z.array(qualityModuleSchema).min(1).max(8),
-          bphfCriteria: z.array(z.enum(BPHF_CRITERIA)).min(1).max(BPHF_CRITERIA.length).optional(),
+          bphfCriteria: z.array(z.string().trim().min(1).max(180)).min(1).max(100).optional(),
           metalDetectorLinesByFactory: z.record(z.string(), z.array(z.string()).min(1).max(25)).optional(),
           priority: z.enum(["normal", "critical"]).default("normal"),
         })
@@ -4849,18 +4923,20 @@ export const qualityRouter = router({
             .from(controlEntries)
             .orderBy(desc(controlEntries.completedAt)),
         ]);
+      const catalogs = await loadControlCatalogs(db);
       const selectedFactories = Array.from(new Set(input.factoryIds));
+      const activeBphfCriteria = Array.from(new Set(catalogs.bphf.points.filter(point => point.active).map(point => point.label)));
       const plannedBphfCriteria = input.modules.includes("bphf")
-        ? Array.from(new Set(input.bphfCriteria ?? BPHF_CRITERIA))
+        ? Array.from(new Set(input.bphfCriteria ?? activeBphfCriteria))
         : null;
+      if (plannedBphfCriteria?.some(criterion => !activeBphfCriteria.includes(criterion)))
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione verificações BPHF ativas no catálogo de configuração." });
       const temperatureFactories = selectedFactories.filter(factoryId =>
-        [1, 2].includes(factoryId)
+        catalogPointsForFactory(catalogs.temperature_controls, factoryId).length > 0
       );
       const plannedMetalDetectorLinesByFactory = input.modules.includes("metal_detectors")
         ? Object.fromEntries(selectedFactories.map(factoryId => {
-            const configuredLines = areaCatalog
-              .filter(area => area.group === "metal" && area.factoryId === factoryId && area.active === "true")
-              .map(area => area.name);
+            const configuredLines = catalogPointsForFactory(catalogs.metal_detectors, factoryId).map(point => point.label);
             const requestedLines = Array.from(new Set(input.metalDetectorLinesByFactory?.[String(factoryId)] ?? configuredLines));
             if (requestedLines.some(line => !configuredLines.includes(line)))
               throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione apenas linhas de Detetores configuradas para cada fábrica." });
@@ -4876,7 +4952,7 @@ export const qualityRouter = router({
         throw new TRPCError({
           code: "BAD_REQUEST",
           message:
-            "Selecione a Fábrica 1 ou a Fábrica 2 para publicar os Controlos de Temperatura.",
+            "Selecione uma fábrica com equipamentos ativos configurados para publicar os Controlos de Temperatura.",
         });
       const plannedControls: {
         module: (typeof qualityModuleValues)[number];
@@ -4931,6 +5007,11 @@ export const qualityRouter = router({
         );
         return { date, controls };
       });
+      for (const control of plannedControls) {
+        if (control.module === "not_applicable") continue;
+        if (!catalogPointsForFactory(catalogs[control.module], control.factoryId ?? 0).length)
+          throw new TRPCError({ code: "BAD_REQUEST", message: `${qualityModuleLabels[control.module]}: não existem pontos ativos para ${control.factoryId ? `a Fábrica ${control.factoryId}` : "este controlo"}. Configure os pontos antes de publicar.` });
+      }
       const controlsToCreate = controlsByDate.flatMap(({ date, controls }) =>
         controls.map(({ module, factoryId }) => ({
           title: `Plano do Dia — ${module.replace(/_/g, " ")}`,
@@ -4951,8 +5032,9 @@ export const qualityRouter = router({
                 : null,
             temperatureEquipmentIds:
               module === "temperature_controls" && factoryId
-                ? [...(TEMPERATURE_EQUIPMENT_IDS_BY_FACTORY[factoryId] ?? [])]
+                ? catalogPointsForFactory(catalogs.temperature_controls, factoryId).map(point => point.id)
                 : null,
+            catalogSnapshot: module !== "not_applicable" ? catalogs[module] : null,
             plannedCoverage: buildPlannedCoverage(
               {
                 module,
@@ -4965,8 +5047,9 @@ export const qualityRouter = router({
                     : null,
                 temperatureEquipmentIds:
                   module === "temperature_controls" && factoryId
-                    ? [...(TEMPERATURE_EQUIPMENT_IDS_BY_FACTORY[factoryId] ?? [])]
+                    ? catalogPointsForFactory(catalogs.temperature_controls, factoryId).map(point => point.id)
                     : null,
+                catalogSnapshot: module !== "not_applicable" ? catalogs[module] : null,
               },
               existingEntries,
               areaCatalog,
@@ -5007,7 +5090,8 @@ export const qualityRouter = router({
               bphfCriteriaPeriodicities: null,
               metalDetectorLines: null,
               temperatureEquipmentIds: null,
-              plannedCoverage: buildPlannedCoverage({ module: "bphf", factoryId, dueAt: date, bphfCriteria: additionalCriteria }, existingEntries, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog),
+              catalogSnapshot: catalogs.bphf,
+              plannedCoverage: buildPlannedCoverage({ module: "bphf", factoryId, dueAt: date, bphfCriteria: additionalCriteria, catalogSnapshot: catalogs.bphf }, existingEntries, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog),
               status: "pending" as const,
               completedAt: null,
               completedByProfileId: null,
@@ -5075,7 +5159,7 @@ export const qualityRouter = router({
   addBphfPlanAddendum: qualityManagerProcedure
     .input(z.object({
       parentTaskId: z.number().int(),
-      bphfCriteria: z.array(z.enum(BPHF_CRITERIA)).min(1).max(BPHF_CRITERIA.length),
+      bphfCriteria: z.array(z.string().trim().min(1).max(180)).min(1).max(100),
       assigneeProfileIds: z.array(z.number().int()).min(1).max(10).optional(),
     }))
     .mutation(async ({ ctx, input }) => {
@@ -5085,7 +5169,11 @@ export const qualityRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione um plano BPHF válido para criar a adenda." });
       if (parent.status === "cancelled")
         throw new TRPCError({ code: "BAD_REQUEST", message: "Não é possível criar uma adenda a um plano cancelado." });
+      const catalog = await getControlCatalog(db, "bphf");
       const selectedCriteria = Array.from(new Set(input.bphfCriteria));
+      const validCriteria = catalogPointsForFactory(catalog, parent.factoryId ?? 0).map(point => point.label);
+      if (selectedCriteria.some(criterion => !validCriteria.includes(criterion)))
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione verificações BPHF ativas para esta fábrica." });
       const relatedTasks = await db.select().from(controlTasks).where(eq(controlTasks.parentTaskId, parent.id));
       const alreadyPlanned = new Set<string>([
         ...(Array.isArray(parent.bphfCriteria) ? parent.bphfCriteria : []),
@@ -5124,7 +5212,8 @@ export const qualityRouter = router({
         bphfCriteriaPeriodicities: null,
         metalDetectorLines: null,
         temperatureEquipmentIds: null,
-        plannedCoverage: buildPlannedCoverage({ module: "bphf", factoryId: parent.factoryId, dueAt: parent.dueAt, bphfCriteria: additionalCriteria }, existingEntries, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog),
+        catalogSnapshot: catalog,
+        plannedCoverage: buildPlannedCoverage({ module: "bphf", factoryId: parent.factoryId, dueAt: parent.dueAt, bphfCriteria: additionalCriteria, catalogSnapshot: catalog }, existingEntries, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, fragileCatalog),
         status: "pending" as const,
         completedAt: null,
         completedByProfileId: null,
@@ -5776,9 +5865,10 @@ export const qualityRouter = router({
         const profileId =
           nextPayload.profile === "congelado" ? "congelado" : "ambiente";
         const profile = getDispatchProfile(profileId);
+        const historicalLimits = nextPayload.temperatureLimits as {product?: number; vehicle?: number} | undefined;
         const limits = {
-          product: profile.productTemperatureLimit,
-          vehicle: profile.vehicleTemperatureLimit,
+          product: typeof historicalLimits?.product === "number" ? historicalLimits.product : profile.productTemperatureLimit,
+          vehicle: typeof historicalLimits?.vehicle === "number" ? historicalLimits.vehicle : profile.vehicleTemperatureLimit,
         };
         const productValidations = input.dispatchProductChecks.map(check => {
           if (check.verificationStatus === "not_verified")
@@ -6149,9 +6239,11 @@ export const qualityRouter = router({
           code: "BAD_REQUEST",
           message: "Indique a justificação para a opção selecionada.",
         });
+      const entryCatalog = input.module !== "not_applicable"
+        ? authorization.task?.catalogSnapshot ?? await getControlCatalog(db, input.module) : null;
       if (input.module === "weekly_checklist") {
         const itemId = input.payload.weeklyChecklistItemId;
-        const item = weeklyChecklistItemsForFactory(input.factoryId ?? 0).find(item => item.id === itemId);
+        const item = catalogPointsForFactory(entryCatalog!, input.factoryId ?? 0).find(item => item.id === itemId);
         if (!input.result || !item || !item.areas.includes(input.area))
           throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione um ponto/área aplicável à fábrica e valide-o como C, NC ou N/A." });
         const slot = coverageSlot("weekly", item.id, input.area);
@@ -6163,7 +6255,9 @@ export const qualityRouter = router({
         ));
         if (completed.has(slot))
           throw new TRPCError({ code: "CONFLICT", message: "Este ponto/área já foi registado nesta tarefa semanal. Utilize a edição do registo existente." });
-        input.payload = { ...input.payload, weeklyChecklistSection: item.section, weeklyFactoryId: item.factoryId };
+        const fields = weeklyChecklistEntryFields(item);
+        input.title = fields.title;
+        input.payload = { ...input.payload, weeklyChecklistLabel: fields.weeklyChecklistLabel, weeklyChecklistSection: item.section, weeklyFactoryId: item.factoryId };
       }
       if (
         input.module === "weekly_checklist" &&
@@ -6213,7 +6307,7 @@ export const qualityRouter = router({
       const completedAt = input.performedAt
         ? new Date(`${input.performedAt}T12:00:00`)
         : new Date();
-      const normalizedPayload = { ...input.payload };
+      let normalizedPayload = { ...input.payload };
       let normalizedResult = input.result ?? null;
       if (input.module === "fragile_items") {
         const payloadState =
@@ -6267,6 +6361,18 @@ export const qualityRouter = router({
           delete normalizedPayload.collaboratorId;
           delete normalizedPayload.collaboratorName;
         }
+      }
+      if (entryCatalog) {
+        const normalized = normalizeCatalogEntry({
+          catalog: entryCatalog, factoryId: input.factoryId ?? null,
+          area: input.area, payload: normalizedPayload, result: normalizedResult,
+          notes: input.notes, title: input.title,
+        });
+        normalizedPayload = normalized.payload;
+        normalizedResult = normalized.result;
+        input.title = normalized.title;
+        input.area = normalized.area;
+        input.payload = normalizedPayload;
       }
       let recurrentFragileSource: { id: number; payload?: unknown } | null = null;
       if (
@@ -6448,7 +6554,11 @@ export const qualityRouter = router({
             entry.factoryId === authorization.task!.factoryId &&
             taskPayload(entry).plannedTaskId === authorization.task!.id
         );
-        if (input.module === "bphf") {
+        if (Array.isArray(authorization.task!.plannedCoverage)) {
+          const expected = authorization.task!.plannedCoverage;
+          const completed = completedCoverageSlots(input.module, coverageEntriesForPlannedTask(taskEntries, authorization.task!));
+          plannedControlComplete = expected.length > 0 && expected.every((slot: string) => completed.has(slot));
+        } else if (input.module === "bphf") {
           plannedControlComplete = bphfTaskComplete(
             authorization.task!,
             taskEntriesForPlan,
@@ -6481,7 +6591,7 @@ export const qualityRouter = router({
             progressChecklistAreas
           );
         } else if (input.module === "weekly_checklist") {
-          const expected = new Set(weeklyChecklistSlots(authorization.task!.factoryId));
+          const expected = new Set(weeklyChecklistSlots(authorization.task!.factoryId, authorization.task!.catalogSnapshot));
           const completed = completedCoverageSlots("weekly_checklist", taskEntriesForPlan);
           plannedControlComplete = expected.size > 0 && Array.from(expected).every(slot => completed.has(slot));
         } else if (input.module === "food_defense") {
@@ -6495,12 +6605,14 @@ export const qualityRouter = router({
             .filter(
               entry =>
                 entry.module === "fragile_items" &&
-                entry.completedAt < new Date(authorization.task!.dueAt)
+                !isDeletedControlEntry(entry) &&
+                localDateKey(fragileInspectionCycleAt(entry)) < localDateKey(new Date(authorization.task!.dueAt))
             )
             .forEach(entry => {
               const itemId = taskPayload(entry).fragileItemId;
-              if (typeof itemId === "number" && !priorInspections.has(itemId))
-                priorInspections.set(itemId, entry.completedAt);
+              const cycleAt = fragileInspectionCycleAt(entry);
+              if (typeof itemId === "number" && (!priorInspections.has(itemId) || cycleAt > priorInspections.get(itemId)!))
+                priorInspections.set(itemId, cycleAt);
             });
           const expectedItemIds = progressFragileItems
             .filter(
@@ -6663,7 +6775,7 @@ export const qualityRouter = router({
     .input(
       z.object({
         operationalDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-        profile: z.enum(["ambiente", "congelado"]),
+        profile: z.string().trim().min(1).max(100),
         orderNumber: z.string().trim().min(1).max(80),
         customer: z.string().trim().min(2).max(160),
         deliveryNote: z.string().trim().max(120).optional(),
@@ -6686,6 +6798,9 @@ export const qualityRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
+      const catalog = await getControlCatalog(db, "dispatch_control");
+      if (!catalog.points.some(point => point.active && point.id === input.profile))
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione um perfil de expedição ativo no catálogo." });
       const existing = await db
         .select({ id: dispatchOrders.id, status: dispatchOrders.status })
         .from(dispatchOrders)
@@ -6830,7 +6945,7 @@ export const qualityRouter = router({
     .input(
       z.object({
         factoryId: z.number().int().optional(),
-        profile: z.enum(["ambiente", "congelado"]),
+        profile: z.string().trim().min(1).max(100),
         orderNumber: z.string().min(1).max(80),
         customer: z.string().min(2).max(160),
         deliveryNote: z.string().max(120).optional(),
@@ -6964,7 +7079,11 @@ export const qualityRouter = router({
           code: "BAD_REQUEST",
           message: "Indique a justificação para a opção selecionada.",
         });
-      const profile = getDispatchProfile(input.profile);
+      const catalog = catalogueForTask(authorization.task, await getControlCatalog(db, "dispatch_control"));
+      const configuredProfile = catalog.points.find(point => point.active && point.id === input.profile);
+      if (!configuredProfile || !Number.isFinite(configuredProfile.limit) || !Number.isFinite(configuredProfile.vehicleLimit))
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione um perfil de expedição válido para o plano." });
+      const profile = { label: configuredProfile.label, productTemperatureLimit: configuredProfile.limit!, vehicleTemperatureLimit: configuredProfile.vehicleLimit! };
       const limits = {
         product: profile.productTemperatureLimit,
         vehicle: profile.vehicleTemperatureLimit,
@@ -9119,6 +9238,7 @@ export const qualityRouter = router({
     .input(z.object({ id: z.number().int(), name: z.string().min(2).max(120) }))
     .mutation(async ({ input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "monthly_checklist");
       const current = await db
         .select()
         .from(checklistAreas)
@@ -9155,6 +9275,7 @@ export const qualityRouter = router({
     .input(z.object({ id: z.number().int() }))
     .mutation(async ({ input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "monthly_checklist");
       const current = await db
         .select()
         .from(checklistAreas)
@@ -9240,6 +9361,7 @@ export const qualityRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "monthly_checklist");
       const factoryIds = Array.from(new Set(input.factoryIds));
       const areaNames = Array.from(
         new Set(input.areaNames.map(normalizeChecklistAreaName))
@@ -9288,6 +9410,7 @@ export const qualityRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "monthly_checklist");
       const factoryIds = Array.from(new Set(input.factoryIds));
       const areaNames = Array.from(
         new Set(input.areaNames.map(normalizeChecklistAreaName))
@@ -9332,10 +9455,9 @@ export const qualityRouter = router({
     .input(z.object({ id: z.number().int() }))
     .mutation(async ({ input }) => {
       const db = await requireDb();
-      await db
-        .delete(checklistItemFactories)
-        .where(eq(checklistItemFactories.checklistItemId, input.id));
-      await db.delete(checklistItems).where(eq(checklistItems.id, input.id));
+      await freezeTaskCatalogs(db, "monthly_checklist");
+      // Retém o ponto e as associações para os planos e registos históricos.
+      await db.update(checklistItems).set({ active: "false" }).where(eq(checklistItems.id, input.id));
       return { success: true };
     }),
 
@@ -9351,7 +9473,8 @@ export const qualityRouter = router({
         task.module === "weekly_checklist" && task.factoryId === input.factoryId && task.area === "Plano do Dia") : null;
       if (input.plannedTaskId && !task)
         throw new TRPCError({ code: "NOT_FOUND", message: "A tarefa semanal não pertence à fábrica selecionada." });
-      const expectedSlots = Array.from(new Set(task?.plannedCoverage?.length ? task.plannedCoverage : weeklyChecklistSlots(input.factoryId)));
+      const catalog = catalogueForTask(task, await getControlCatalog(db, "weekly_checklist"));
+      const expectedSlots = Array.from(new Set(Array.isArray(task?.plannedCoverage) ? task.plannedCoverage : weeklyChecklistSlots(input.factoryId, catalog)));
       const relevant = task ? entries.filter(entry => entryMatchesPlannedTask(entry, task)) : [];
       const completedSlots = completedCoverageSlots("weekly_checklist", relevant);
       const latestBySlot = new Map<string, {itemId: string; area: string; result: (typeof resultValues)[number] | null; notes: string | null}>();
@@ -9427,7 +9550,7 @@ export const qualityRouter = router({
           task.area === "Plano do Dia" && !task.sourceEntryId && task.status !== "cancelled" &&
           task.factoryId === factory.id && localDateKey(new Date(task.dueAt)).slice(0, 7) === localDateKey(now).slice(0, 7));
         const plannedChecks = monthPlans.length ? Array.from(new Set(monthPlans.flatMap(task =>
-          task.plannedCoverage?.length ? task.plannedCoverage.flatMap(slot => {
+          Array.isArray(task.plannedCoverage) ? task.plannedCoverage.flatMap(slot => {
             try { const parsed = JSON.parse(slot); return parsed[0] === "monthly" ? [`${parsed[1]}:${parsed[2]}`] : []; }
             catch { return []; }
           }) : legacyPlannedChecks
@@ -9524,6 +9647,7 @@ export const qualityRouter = router({
           .orderBy(desc(controlEntries.completedAt)),
       ]);
       const lastInspections = new Map<number, Date>();
+      const lastActualInspections = new Map<number, Date>();
       entries.forEach(entry => {
         const payload = entry.payload;
         const itemId =
@@ -9531,7 +9655,10 @@ export const qualityRouter = router({
             ? (payload as { fragileItemId?: unknown }).fragileItemId
             : null;
         if (typeof itemId === "number" && !isDeletedControlEntry(entry)) {
-          const inspectionAt = fragileInspectionAt(entry);
+          const inspectionAt = fragileInspectionCycleAt(entry);
+          const actualAt = fragileInspectionAt(entry);
+          const latestActual = lastActualInspections.get(itemId);
+          if (!latestActual || actualAt > latestActual) lastActualInspections.set(itemId, actualAt);
           const latestInspection = lastInspections.get(itemId);
           if (!latestInspection || inspectionAt > latestInspection)
             lastInspections.set(itemId, inspectionAt);
@@ -9546,16 +9673,18 @@ export const qualityRouter = router({
             (!input?.periodicity || item.periodicity === input.periodicity)
         )
         .map(item => {
-          const lastInspectionAt = lastInspections.get(item.id) ?? null;
-          const nextReferenceDate = lastInspectionAt
-            ? businessDayAfter(lastInspectionAt)
+          const lastInspectionAt = lastActualInspections.get(item.id) ?? null;
+          const lastCycleAt = lastInspections.get(item.id) ?? null;
+          const nextReferenceDate = lastCycleAt
+            ? businessDayAfter(lastCycleAt)
             : now;
           return {
             ...item,
             lastInspectionAt,
+            lastCycleAt,
             nextInspectionAt: fragileInspectionDueDate(
               item.periodicity,
-              lastInspectionAt,
+              lastCycleAt,
               nextReferenceDate
             ),
           };
@@ -9591,6 +9720,7 @@ export const qualityRouter = router({
           .orderBy(desc(controlEntries.completedAt)),
       ]);
       const lastInspections = new Map<number, Date>();
+      const lastActualInspections = new Map<number, Date>();
       entries.forEach(entry => {
         const payload = entry.payload;
         const fragileItemId =
@@ -9598,7 +9728,10 @@ export const qualityRouter = router({
             ? (payload as { fragileItemId?: unknown }).fragileItemId
             : null;
         if (typeof fragileItemId === "number" && !isDeletedControlEntry(entry)) {
-          const inspectionAt = fragileInspectionAt(entry);
+          const inspectionAt = fragileInspectionCycleAt(entry);
+          const actualAt = fragileInspectionAt(entry);
+          const latestActual = lastActualInspections.get(fragileItemId);
+          if (!latestActual || actualAt > latestActual) lastActualInspections.set(fragileItemId, actualAt);
           const latestInspection = lastInspections.get(fragileItemId);
           if (!latestInspection || inspectionAt > latestInspection)
             lastInspections.set(fragileItemId, inspectionAt);
@@ -9624,7 +9757,7 @@ export const qualityRouter = router({
       const entriesForPlannedTask = plannedTask
         ? new Set(
             entries
-              .filter(entry => Number(entryPayload(entry).plannedTaskId) === plannedTask.id)
+              .filter(entry => !isDeletedControlEntry(entry) && Number(entryPayload(entry).plannedTaskId) === plannedTask.id)
               .map(entry => Number(entryPayload(entry).fragileItemId))
           )
         : null;
@@ -9643,16 +9776,24 @@ export const qualityRouter = router({
           )
         : null;
       const activeFragileItemIds = new Set(items.filter(item => item.status === "active").map(item => item.id));
-      if (plannedItemIds) for (const id of Array.from(plannedItemIds)) if (!activeFragileItemIds.has(id)) plannedItemIds.delete(id);
+      if (plannedItemIds && !plannedTask?.catalogSnapshot) for (const id of Array.from(plannedItemIds)) if (!activeFragileItemIds.has(id)) plannedItemIds.delete(id);
       const lastInspectionsBeforeReference = new Map<number, Date>();
       entries.forEach(entry => {
         const itemId = Number(entryPayload(entry).fragileItemId);
-        if (!Number.isInteger(itemId) || fragileInspectionOperationalDate(entry) >= referenceDateKey) return;
-        const inspectionAt = fragileInspectionAt(entry);
+        if (!Number.isInteger(itemId) || isDeletedControlEntry(entry) || localDateKey(fragileInspectionCycleAt(entry)) >= referenceDateKey) return;
+        const inspectionAt = fragileInspectionCycleAt(entry);
+          const actualAt = fragileInspectionAt(entry);
         const current = lastInspectionsBeforeReference.get(itemId);
         if (!current || inspectionAt > current) lastInspectionsBeforeReference.set(itemId, inspectionAt);
       });
-      const pendingCandidates = items
+      const frozenPoints = plannedTask?.catalogSnapshot?.module === "fragile_items"
+        ? catalogPointsForFactory(plannedTask.catalogSnapshot, plannedTask.factoryId ?? 0) : [];
+      const frozenById = new Map(frozenPoints.map(point => [Number(point.id), point]));
+      const operationalItems = items.map(item => {
+        const point = frozenById.get(item.id);
+        return point ? { ...item, name: point.label, location: point.areas[0] ?? item.location, periodicity: point.periodicity ?? item.periodicity, status: "active" as const } : item;
+      });
+      const pendingCandidates = operationalItems
         .filter(
           item => item.status === "active" &&
             (!input?.factoryId || item.factoryId === input.factoryId) &&
@@ -9660,26 +9801,28 @@ export const qualityRouter = router({
             (!input?.periodicity || item.periodicity === input.periodicity)
         )
         .map(item => {
-          const lastInspectionAt = (plannedTask ? lastInspectionsBeforeReference.get(item.id) : lastInspections.get(item.id)) ?? null;
+          const lastInspectionAt = lastActualInspections.get(item.id) ?? null;
+          const lastCycleAt = (plannedTask ? lastInspectionsBeforeReference.get(item.id) : lastInspections.get(item.id)) ?? null;
           const completedForPlannedTask = entriesForPlannedTask?.has(item.id) ?? false;
           return {
             ...item,
             lastInspectionAt,
+            lastCycleAt,
             completedForPlannedTask,
             dueAt: fragileInspectionDueDate(
               item.periodicity,
-              lastInspectionAt,
+              lastCycleAt,
               referenceDate
             ),
             delayDays: fragileInspectionDelayDays(
               item.periodicity,
-              lastInspectionAt,
+              lastCycleAt,
               referenceDate
             ),
           };
         })
         .filter(item => {
-          const pending = !item.completedForPlannedTask && isFragileInspectionPending(item.periodicity, item.lastInspectionAt, referenceDate);
+          const pending = !item.completedForPlannedTask && (plannedItemIds ? plannedItemIds.has(item.id) : isFragileInspectionPending(item.periodicity, item.lastCycleAt, referenceDate));
           return pending;
         })
       return pendingCandidates
@@ -9746,7 +9889,7 @@ export const qualityRouter = router({
         });
     }),
 
-  addFragileItem: qualityOperatorProcedure
+  addFragileItem: qualityManagerProcedure
     .input(
       z.object({
         name: z.string().min(2).max(180),
@@ -9754,10 +9897,12 @@ export const qualityRouter = router({
         factoryId: z.number().int().optional(),
         periodicity: z.enum(["D", "S", "Q", "M"]).default("M"),
         itemType: z.enum(["Vidro", "Plástico rígido", "Outro"]),
+        riskLevel: fragileRiskLevelSchema.optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "fragile_items");
       if (!input.factoryId)
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -9797,7 +9942,7 @@ export const qualityRouter = router({
       return { success: true };
     }),
 
-  updateFragileItem: qualityOperatorProcedure
+  updateFragileItem: qualityManagerProcedure
     .input(
       z.object({
         id: z.number().int(),
@@ -9806,10 +9951,12 @@ export const qualityRouter = router({
         factoryId: z.number().int().nullable(),
         periodicity: z.enum(["D", "S", "Q", "M"]),
         itemType: z.enum(["Vidro", "Plástico rígido", "Outro"]),
+        riskLevel: fragileRiskLevelSchema.optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "fragile_items");
       const item = (
         await db
           .select()
@@ -9855,6 +10002,7 @@ export const qualityRouter = router({
           factoryId: input.factoryId,
           periodicity: input.periodicity,
           itemType: input.itemType,
+          ...(input.riskLevel ? { riskLevel: input.riskLevel } : {}),
           updatedBy: ctx.user!.openId,
           updatedByProfileId: ctx.operatorProfile!.id,
           updatedByName: ctx.operatorProfile!.name,
@@ -9863,7 +10011,7 @@ export const qualityRouter = router({
       return { success: true };
     }),
 
-  renameFragileArea: qualityOperatorProcedure
+  renameFragileArea: qualityManagerProcedure
     .input(
       z.object({
         factoryId: z.number().int(),
@@ -9873,6 +10021,7 @@ export const qualityRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "fragile_items");
       if (input.currentName === input.nextName)
         return { success: true, updated: 0 };
       const [sourceArea, targetArea] = await Promise.all([
@@ -9947,7 +10096,7 @@ export const qualityRouter = router({
       return { success: true, updated: matchingItems.length };
     }),
 
-  createFragileArea: qualityOperatorProcedure
+  createFragileArea: qualityManagerProcedure
     .input(
       z.object({
         factoryId: z.number().int(),
@@ -10000,7 +10149,7 @@ export const qualityRouter = router({
       return { success: true, reactivated: false };
     }),
 
-  deleteFragileArea: qualityOperatorProcedure
+  deleteFragileArea: qualityManagerProcedure
     .input(
       z.object({
         factoryId: z.number().int(),
@@ -10009,6 +10158,7 @@ export const qualityRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "fragile_items");
       const area = (
         await db
           .select()
@@ -10054,7 +10204,7 @@ export const qualityRouter = router({
       return { success: true };
     }),
 
-  mergeFragileAreas: qualityOperatorProcedure
+  mergeFragileAreas: qualityManagerProcedure
     .input(
       z.object({
         factoryId: z.number().int(),
@@ -10069,6 +10219,7 @@ export const qualityRouter = router({
           message: "Selecione duas áreas diferentes para fundir.",
         });
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "fragile_items");
       const [sourceItems, targetItems, sourceArea, targetArea] =
         await Promise.all([
           db
@@ -10151,7 +10302,7 @@ export const qualityRouter = router({
       return { success: true, updated: sourceItems.length };
     }),
 
-  uploadFragileReferenceImage: qualityOperatorProcedure
+  uploadFragileReferenceImage: qualityManagerProcedure
     .input(
       z.object({
         itemId: z.number().int(),
@@ -10353,10 +10504,11 @@ export const qualityRouter = router({
       }
     }),
 
-  deleteFragileItem: qualityOperatorProcedure
+  deleteFragileItem: qualityManagerProcedure
     .input(z.object({ id: z.number().int() }))
     .mutation(async ({ input }) => {
       const db = await requireDb();
+      await freezeTaskCatalogs(db, "fragile_items");
       const item = (
         await db
           .select()

@@ -14,6 +14,9 @@ const noopMutation = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false }
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     useUtils: () => ({ quality: { dashboard: { invalidate: vi.fn() }, reports: { invalidate: vi.fn() }, listNcs: { invalidate: vi.fn() }, fragilePending: { invalidate: vi.fn() }, listFragileItems: { invalidate: vi.fn() }, listFragileAreas: { invalidate: vi.fn() }, fragileInspectionHistory: { invalidate: vi.fn() } } }),
+    controlConfiguration: {
+      catalog: { useQuery: () => ({ data: undefined, isLoading: false }) },
+    },
     quality: {
       metadata: { useQuery: () => ({ data: { factories: [{ id: 1, name: "Fábrica 1 (Fatiado)" }], areas: [] } }) },
       listFragileAreas: { useQuery: () => ({ data: [{ id: 1, factoryId: 1, name: "Produção", active: "true" }] }) },

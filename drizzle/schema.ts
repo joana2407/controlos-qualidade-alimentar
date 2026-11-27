@@ -1,4 +1,5 @@
 import { boolean, date, index, int, json, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
+import type { ControlCatalog } from "../shared/control-catalog";
 
 /**
  * Core user table backing auth flow.
@@ -176,6 +177,7 @@ export const controlTasks = mysqlTable("control_tasks", {
   metalDetectorLines: json("metalDetectorLines").$type<string[] | null>(),
   temperatureEquipmentIds: json("temperatureEquipmentIds").$type<string[] | null>(),
   plannedCoverage: json("plannedCoverage").$type<string[] | null>(),
+  catalogSnapshot: json("catalogSnapshot").$type<ControlCatalog | null>(),
   status: mysqlEnum("task_status", ["pending", "completed", "cancelled"]).default("pending").notNull(),
   completedAt: timestamp("completedAt"),
   completedByProfileId: int("completedByProfileId"),
@@ -187,6 +189,19 @@ export const controlTasks = mysqlTable("control_tasks", {
   createdBy: varchar("createdBy", { length: 64 }).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
 }, (table) => [index("task_due_idx").on(table.dueAt), index("task_module_idx").on(table.module), index("task_factory_idx").on(table.factoryId), index("task_operator_idx").on(table.completedByProfileId), index("task_source_entry_idx").on(table.sourceEntryId), index("task_parent_idx").on(table.parentTaskId)]);
+
+/** Revisões imutáveis da configuração. Desativar nunca elimina registos anteriores. */
+export const controlCatalogVersions = mysqlTable("control_catalog_versions", {
+  id: int("id").autoincrement().primaryKey(),
+  module: varchar("module", { length: 48 }).notNull(),
+  revision: int("revision").notNull(),
+  catalog: json("catalog").$type<ControlCatalog>().notNull(),
+  reason: varchar("reason", { length: 500 }).notNull(),
+  changedByProfileId: int("changedByProfileId").notNull(),
+  changedByName: varchar("changedByName", { length: 160 }).notNull(),
+  changedBy: varchar("changedBy", { length: 64 }).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+}, table => [uniqueIndex("control_catalog_module_revision_idx").on(table.module, table.revision)]);
 
 export const controlEntries = mysqlTable("control_entries", {
   id: int("id").autoincrement().primaryKey(),
@@ -210,7 +225,7 @@ export const controlEntries = mysqlTable("control_entries", {
 export const dispatchOrders = mysqlTable("dispatch_orders", {
   id: int("id").autoincrement().primaryKey(),
   operationalDate: date("operationalDate").notNull(),
-  profile: mysqlEnum("dispatch_order_profile", ["ambiente", "congelado"]).notNull(),
+  profile: varchar("dispatch_order_profile", { length: 100 }).notNull(),
   orderNumber: varchar("orderNumber", { length: 80 }).notNull(),
   customer: varchar("customer", { length: 160 }).notNull(),
   deliveryNote: varchar("deliveryNote", { length: 120 }),
