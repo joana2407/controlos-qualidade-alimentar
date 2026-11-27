@@ -32,8 +32,12 @@ vi.mock("@/components/ui/select", async () => {
   const React = await import("react");
   type SelectState = { value: string; disabled?: boolean; onValueChange: (value: string) => void; options: React.ReactNode[] };
   const Context = React.createContext<SelectState | null>(null);
-  function SelectItem({ children, value }: { children: React.ReactNode; value: string }) {
-    return <option value={value}>{children}</option>;
+  function SelectItem({ children, value, textValue, ...props }: React.OptionHTMLAttributes<HTMLOptionElement> & {
+    value: string; textValue?: string; "data-area-state"?: "completed" | "pending";
+  }) {
+    // Radix's textValue becomes plain option text, not an invalid DOM attribute
+    // or nested markup inside the native select used by these flow tests.
+    return <option {...props} value={value}>{textValue ?? children}</option>;
   }
   function optionsFrom(children: React.ReactNode): React.ReactNode[] {
     return React.Children.toArray(children).flatMap(child => {
@@ -104,6 +108,23 @@ function mount(factoryId = 1, mutateAsync = vi.fn(async input => { persist(input
 }
 function setArea(area: string) {
   fireEvent.change(screen.getByRole("combobox", { name: "Área / zona" }), { target: { value: area } });
+}
+function areaSelect() {
+  return screen.getByRole("combobox", { name: "Área / zona" }) as HTMLSelectElement;
+}
+function expectAreaState(area: string, state: "completed" | "pending", completed: number, total: number, nc = 0) {
+  const select = areaSelect();
+  const option = Array.from(select.options).find(option => option.value === area)!;
+  expect(option, `Opção da área ${area}`).toBeTruthy();
+  expect(option.getAttribute("data-area-state")).toBe(state);
+  expect(option.className).toContain(state === "completed" ? "emerald" : "amber");
+  expect(option.textContent).toBe(`${area} — ${state === "completed" ? "Concluída" : "Pendente"} · ${completed}/${total} guardados${nc ? ` · ${nc} NC` : ""}`);
+  expect(option.hasAttribute("textValue")).toBe(false);
+  if (select.value === area) {
+    expect(select.getAttribute("data-area-state")).toBe(state);
+    expect(select.className).toContain(state === "completed" ? "emerald" : "amber");
+    expect(select.className).not.toContain(state === "completed" ? "amber" : "emerald");
+  }
 }
 function card(itemId: string) {
   const item = [1, 2, 3].flatMap(weeklyChecklistItemsForFactory).find(item => item.id === itemId)!;
@@ -249,6 +270,7 @@ describe("Controlo Semanal — fluxo UI por ponto/área", () => {
       .mockImplementationOnce(async () => { await second.promise; })
       .mockImplementation(async input => { persist(input); });
     mount(1, mutateAsync);
+    expectAreaState(area, "pending", 0, 3);
     choose("F1-01", "C"); choose("F1-02", "NC", "Nota NC parcial"); choose("F1-05", "N/A");
     const save = screen.getByRole("button", { name: "Guardar área" });
     const form = save.closest("form")!;
@@ -265,9 +287,12 @@ describe("Controlo Semanal — fluxo UI por ponto/área", () => {
     await act(async () => { first.resolve(); });
     expect(mutateAsync).toHaveBeenCalledTimes(2);
     expect(within(card("F1-01")).getByText("Ponto guardado")).toBeTruthy();
+    expectAreaState(area, "pending", 1, 3, 1);
     await act(async () => { second.reject(new Error("Falha simulada no segundo ponto")); });
     await waitFor(() => expect(mocks.invalidate).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("alert").textContent).toContain("Os pontos já guardados não serão reenviados");
+    expectAreaState(area, "pending", 1, 3, 1);
+    expectAreaState(secondArea, "pending", 0, 1);
     expect(mutateAsync).toHaveBeenCalledTimes(2);
     expect(screen.getByText(/Cobertura total da fábrica: 1 de 4/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Guardar área" }));
@@ -276,6 +301,8 @@ describe("Controlo Semanal — fluxo UI por ponto/área", () => {
     expect(mutateAsync.mock.calls[2][0]).toMatchObject({ result: "NC", notes: "Nota NC parcial" });
     expect(screen.getByText(/Cobertura total da fábrica: 3 de 4/)).toBeTruthy();
     expect(screen.getByText(/Cobertura da área: 3 de 3/)).toBeTruthy();
+    expectAreaState(area, "completed", 3, 3, 1);
+    expectAreaState(secondArea, "pending", 0, 1);
   });
 
   it("não permite retomar se atualizar o progresso falhar, preservando sucessos locais", async () => {
@@ -497,5 +524,122 @@ describe("Controlo Semanal — filtros rápidos NC", () => {
     expect(visibleCards()).toHaveLength(4);
     expect(within(card("F1-02")).getByText(/Nota C oculta/)).toBeTruthy();
     expect(within(card("F1-06")).getByText(/Nota N\/A oculta/)).toBeTruthy();
+  });
+});
+describe("Controlo Semanal — estado de conclusão no seletor de área", () => {
+  it("marca áreas com zero ou parte dos pontos guardados como pendentes e conserva os valores originais", () => {
+    const [first, second, third] = weeklyChecklistItemsForFactory(1)[0].areas;
+    const progress = progressFor(1, [slot("F1-01", first), slot("F1-02", first), slot("F1-01", second), slot("F1-01", third)]);
+    progress.completed = [{ itemId: "F1-01", area: first, result: "C", notes: null }];
+    progress.completedCount = 1;
+    mocks.progress.set(1, progress);
+    mount();
+    expect(Array.from(areaSelect().options).map(option => option.value)).toEqual(["", first, second, third]);
+    expectAreaState(first, "pending", 1, 2);
+    expectAreaState(second, "pending", 0, 1);
+    expectAreaState(third, "pending", 0, 1);
+    setArea(second);
+    expect(areaSelect().value).toBe(second);
+    expectAreaState(second, "pending", 0, 1);
+    expectAreaState(first, "pending", 1, 2);
+  });
+
+  it("todos os C/NC/N/A guardados tornam a área verde/concluída, mesmo com NC, sem concluir outra área", () => {
+    const [area, otherArea] = weeklyChecklistItemsForFactory(1)[0].areas;
+    const progress = progressFor(1, ["F1-01", "F1-02", "F1-05"].map(id => slot(id, area)).concat(slot("F1-01", otherArea)));
+    progress.completed = [
+      { itemId: "F1-01", area, result: "C", notes: null },
+      { itemId: "F1-02", area, result: "NC", notes: "NC não impede a conclusão da área" },
+      { itemId: "F1-05", area, result: "N/A", notes: null },
+    ];
+    progress.completedCount = 3;
+    mocks.progress.set(1, progress);
+    const { mutateAsync } = mount();
+    expectAreaState(area, "completed", 3, 3, 1);
+    expectAreaState(otherArea, "pending", 0, 1);
+    expect(screen.getByRole("button", { name: "Área já guardada" })).toBeTruthy();
+    expect(screen.getByText("Verde: área concluída")).toBeTruthy();
+    expect(screen.getByText("Âmbar: área pendente")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(visibleCards()).toHaveLength(1);
+    expectAreaState(area, "completed", 3, 3, 1);
+    setArea(otherArea);
+    expectAreaState(otherArea, "pending", 0, 1);
+    expectAreaState(area, "completed", 3, 3, 1);
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("rascunhos C/NC/N/A e Apenas NC não contam como guardados nem reduzem o total da área", () => {
+    const [area, otherArea] = weeklyChecklistItemsForFactory(1)[0].areas;
+    const progress = progressFor(1, ["F1-01", "F1-02", "F1-05", "F1-06"].map(id => slot(id, area)).concat(slot("F1-01", otherArea)));
+    progress.completed = [{ itemId: "F1-01", area, result: "NC", notes: "NC guardado" }];
+    progress.completedCount = 1;
+    mocks.progress.set(1, progress);
+    const { mutateAsync } = mount();
+    expectAreaState(area, "pending", 1, 4, 1);
+    choose("F1-02", "C");
+    choose("F1-05", "NC", "NC apenas em rascunho");
+    choose("F1-06", "N/A");
+    expect((screen.getByRole("button", { name: "Guardar área" }) as HTMLButtonElement).disabled).toBe(false);
+    expectAreaState(area, "pending", 1, 4, 2);
+    fireEvent.click(screen.getByRole("button", { name: "Apenas NC" }));
+    expect(visibleCards()).toHaveLength(2);
+    expectAreaState(area, "pending", 1, 4, 2);
+    expectAreaState(otherArea, "pending", 0, 1);
+    setArea(otherArea);
+    expectAreaState(otherArea, "pending", 0, 1);
+    expect(screen.getByText("Não existem pontos NC nesta área.")).toBeTruthy();
+    setArea(area);
+    fireEvent.click(screen.getByRole("button", { name: "Todos os pontos" }));
+    expectAreaState(area, "pending", 1, 4, 2);
+    expect((within(card("F1-05")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("NC apenas em rascunho");
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("guardar retoma uma área parcial e atualiza a cor persistida sem transportar conclusão entre fábricas ou snapshots", async () => {
+    const area = "Armazém de Expedição";
+    const otherArea = weeklyChecklistItemsForFactory(1)[0].areas[0];
+    const progress = progressFor(1, [slot("F1-01", area), slot("F1-05", area), slot("F1-01", otherArea)]);
+    progress.completed = [{ itemId: "F1-01", area, result: "C", notes: null }];
+    progress.completedCount = 1;
+    mocks.progress.set(1, progress);
+    mocks.progress.set(2, progressFor(2, [slot("F2-01", area)]));
+    const { mutateAsync } = mount();
+    setArea(area);
+    expectAreaState(area, "pending", 1, 2);
+    choose("F1-05", "NC", "NC guardado ao retomar");
+    expectAreaState(area, "pending", 1, 2, 1);
+    fireEvent.click(screen.getByRole("button", { name: "Guardar área" }));
+    await waitFor(() => expectAreaState(area, "completed", 2, 2, 1));
+    await waitFor(() => expect(mocks.invalidate).toHaveBeenCalledTimes(1));
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0]).toMatchObject({ factoryId: 1, plannedTaskId: 701, area, result: "NC", payload: { weeklyChecklistItemId: "F1-05" } });
+    expectAreaState(otherArea, "pending", 0, 1);
+    fireEvent.change(screen.getByRole("combobox", { name: "Fábrica do Controlo Semanal" }), { target: { value: "2" } });
+    expectAreaState(area, "pending", 0, 1);
+    expect(Array.from(areaSelect().options).map(option => option.value)).toEqual(["", area]);
+    fireEvent.change(screen.getByRole("combobox", { name: "Fábrica do Controlo Semanal" }), { target: { value: "1" } });
+    // Returning after scope reset exercises persisted mock data, not drafts.
+    expectAreaState(area, "completed", 2, 2, 1);
+    await act(async () => {
+      mocks.progress.set(1, {
+        ...progressFor(1, ["F1-01", "F1-02", "F1-05"].map(id => slot(id, area))),
+        taskId: 1701,
+        completed: [
+          { itemId: "F1-01", area, result: "N/A", notes: null },
+          { itemId: "F1-06", area, result: "NC", notes: "Fora do snapshot e da matriz aplicável" },
+          { itemId: "F2-01", area, result: "NC", notes: "Ponto de outra fábrica" },
+          { itemId: "F1-01", area: otherArea, result: "NC", notes: "Área fora da nova tarefa" },
+        ],
+        completedCount: 4,
+      });
+      publish();
+    });
+    expectAreaState(area, "pending", 1, 3);
+    expect(Array.from(areaSelect().options).map(option => option.value)).toEqual(["", area]);
+    expect(within(card("F1-01")).getByText("N/A")).toBeTruthy();
+    expect((within(card("F1-05")).getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+    expect(screen.queryByText(/NC guardado ao retomar/)).toBeNull();
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
   });
 });

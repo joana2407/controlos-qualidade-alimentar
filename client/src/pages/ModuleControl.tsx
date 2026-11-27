@@ -6068,6 +6068,12 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     () => items.filter(item => item.areas.includes(area) && expectedSlots.has(slotKey(item.id, area))),
     [area, items, expectedSlots]
   );
+  const areaProgressByName = useMemo(() => new Map(areas.map(itemArea => {
+    const points = items.filter(item => item.areas.includes(itemArea) && expectedSlots.has(slotKey(item.id, itemArea)));
+    const completed = points.filter(item => saved.has(slotKey(item.id, itemArea))).length;
+    return [itemArea, { total: points.length, completed, done: points.length > 0 && completed === points.length }];
+  })), [areas, items, expectedSlots, saved]);
+  const selectedAreaProgress = areaProgressByName.get(area);
   const resultFor = (itemId: string, itemArea = area) => {
     const key = slotKey(itemId, itemArea);
     return saved.has(key) ? saved.get(key)?.result : results[key];
@@ -6215,9 +6221,45 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
             <div className="space-y-2">
               <Label htmlFor="weekly-area">Área / zona</Label>
               <Select value={area} onValueChange={guardAreaChange} disabled={locked || !areas.length}>
-                <SelectTrigger id="weekly-area" aria-label="Área / zona"><SelectValue placeholder="Selecione a área" /></SelectTrigger>
-                <SelectContent>{areas.map(item => <SelectItem key={item} value={item}>{item}{(ncCountByArea.get(item) ?? 0) > 0 ? ` · ${ncCountByArea.get(item)} NC` : ""}</SelectItem>)}</SelectContent>
+                <SelectTrigger id="weekly-area" aria-label="Área / zona"
+                  data-area-state={selectedAreaProgress ? (selectedAreaProgress.done ? "completed" : "pending") : undefined}
+                  className={`h-auto min-h-14 w-full whitespace-normal data-[size=default]:h-auto ${selectedAreaProgress ? selectedAreaProgress.done
+                    ? "border-emerald-300 bg-emerald-50 text-emerald-950 focus-visible:ring-emerald-500/30"
+                    : "border-amber-300 bg-amber-50 text-amber-950 focus-visible:ring-amber-500/30" : ""}`}>
+                  <SelectValue placeholder="Selecione a área" className="min-w-0 flex-1 whitespace-normal text-left !line-clamp-none" />
+                </SelectTrigger>
+                <SelectContent className="max-w-[calc(100vw-2rem)]">
+                  {areas.map(item => {
+                    const status = areaProgressByName.get(item)!;
+                    const nc = ncCountByArea.get(item) ?? 0;
+                    const statusLabel = status.done ? "Concluída" : "Pendente";
+                    return (
+                      <SelectItem key={item} value={item}
+                        textValue={`${item} — ${statusLabel} · ${status.completed}/${status.total} guardados${nc ? ` · ${nc} NC` : ""}`}
+                        data-area-state={status.done ? "completed" : "pending"}
+                        className={`my-1 py-2.5 ${status.done
+                          ? "bg-emerald-50 text-emerald-950 focus:bg-emerald-100 focus:text-emerald-950"
+                          : "bg-amber-50 text-amber-950 focus:bg-amber-100 focus:text-amber-950"}`}>
+                        <span className="flex min-w-0 flex-col items-start gap-1 whitespace-normal text-left">
+                          <span className="break-words font-medium leading-snug">{item}</span>
+                          <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                            <span className={`inline-flex items-center gap-1 font-semibold ${status.done ? "text-emerald-800" : "text-amber-800"}`}>
+                              {status.done ? <CheckCircle2 className="size-3.5 text-emerald-700" aria-hidden="true" /> : <CalendarClock className="size-3.5 text-amber-700" aria-hidden="true" />}
+                              {statusLabel}
+                            </span>
+                            <span>{status.completed}/{status.total} guardados</span>
+                            {nc > 0 && <span className="rounded-full bg-red-100 px-2 py-0.5 font-semibold text-red-800">{nc} NC</span>}
+                          </span>
+                        </span>
+                      </SelectItem>
+                    );
+                  })}
+                </SelectContent>
               </Select>
+              <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs" aria-label="Legenda do estado das áreas">
+                <span className="inline-flex items-center gap-1.5 text-emerald-800"><span className="size-2.5 rounded-full bg-emerald-600" aria-hidden="true" />Verde: área concluída</span>
+                <span className="inline-flex items-center gap-1.5 text-amber-800"><span className="size-2.5 rounded-full bg-amber-500" aria-hidden="true" />Âmbar: área pendente</span>
+              </div>
             </div>
             <div>
               <div className="mb-2 flex justify-between text-sm"><span>Conformidade</span><span className="font-mono-ui font-semibold">{conformity}%</span></div>
@@ -6234,6 +6276,13 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
                 <span>Cobertura da área: {completedArea} de {grouped.length} pontos guardados</span>
               </div>
               <Progress value={coverage} />
+              {selectedAreaProgress && (
+                <div className={`rounded-xl border p-3 text-sm ${selectedAreaProgress.done ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
+                  <span className="font-semibold">{selectedAreaProgress.done ? "Área concluída" : "Área pendente"}</span>
+                  <span>{" · "}{selectedAreaProgress.completed} de {selectedAreaProgress.total} pontos guardados</span>
+                </div>
+              )}
+              <p className="text-xs text-muted-foreground">Uma área só fica concluída quando todos os seus pontos estão guardados com C, NC ou N/A. Uma área concluída pode ter NC, assinalados a vermelho.</p>
               <p className="text-xs text-muted-foreground">Guardar esta área não conclui toda a fábrica. A cobertura inclui C, NC e N/A; a conformidade exclui N/A.</p>
               <p className="text-xs text-muted-foreground">Os pontos guardados são apenas de consulta. Para os editar, utilize o histórico de resultados existente.</p>
             </CardContent>
