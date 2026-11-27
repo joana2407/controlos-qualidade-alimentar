@@ -41,7 +41,7 @@ export const FOOD_DEFENSE_CRITERIA: FoodDefenseCriterion[] = [
     "id": "fd-7",
     "section": "1.1. Proteção do exterior do edifício",
     "criterion": "O Exterior do edifício está controlado para impedir o acesso de pessoas não autorizadas?",
-    "implementedControls": "1) A Fabrica encontra-se vedada e os portões apenas são abertos para acesso de cargas e descargas; 2) As câmaras de vigilância abrangem todo o perímetro exterior, inclusivé as bocas de descarga dos silos; 3) R-P8.3 - Check-List Mensal"
+    "implementedControls": "1) A Fabrica encontra-se vedada e os portões apenas são abertos para acesso de cargas e descargas; 2) As câmaras de vigilância abrangem todo o perímetro exterior, inclusivé as bocas de descarga dos silos; 3) R-P8.3 - Controlo Mensal"
   },
   {
     "id": "fd-8",
@@ -191,7 +191,7 @@ export const FOOD_DEFENSE_CRITERIA: FoodDefenseCriterion[] = [
     "id": "fd-32",
     "section": "2.1. Controlo de Acessos Interior",
     "criterion": "Há procedimentos para controlo de balneários, armários de limpeza, cacifos pessoais e zonas de armazenagem?",
-    "implementedControls": "R-P8.3 - Check-List Mensal"
+    "implementedControls": "R-P8.3 - Controlo Mensal"
   },
   {
     "id": "fd-33",
@@ -419,7 +419,7 @@ export const FOOD_DEFENSE_CRITERIA: FoodDefenseCriterion[] = [
     "id": "fd-70",
     "section": "2.4. Procedimentos de Food Defense para as zonas de armazenamento de MP",
     "criterion": "Realizam-se com regularidade inspecções de segurança de instalações de armazenamento?",
-    "implementedControls": "R-P8.3 - Check-List Mensal"
+    "implementedControls": "R-P8.3 - Controlo Mensal"
   },
   {
     "id": "fd-71",
@@ -737,7 +737,7 @@ export const FOOD_DEFENSE_CRITERIA: FoodDefenseCriterion[] = [
     "id": "fd-123",
     "section": "6. SEGURANÇA DO PESSOAL",
     "criterion": "Existe a prática de inspeccionar periodicamente os cacifos dos funcionário?",
-    "implementedControls": "R-P8.3 - Check-List Mensal"
+    "implementedControls": "R-P8.3 - Controlo Mensal"
   },
   {
     "id": "fd-124",

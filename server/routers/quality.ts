@@ -241,7 +241,7 @@ const qualityModuleLabels: Record<string, string> = {
   metal_detectors: "Detetores de metais",
   sensory: "Controlo sensorial",
   shelf_life: "Shelf-life",
-  monthly_checklist: "Checklist Mensal",
+  monthly_checklist: "Controlo Mensal",
   weekly_checklist: "Controlo Semanal",
   suggestion_boxes: "Caixas de sugestões",
   fragile_items: "Quebráveis",
@@ -563,7 +563,7 @@ const REQUIRED_MODULE_FREQUENCIES = [
   {
     module: "monthly_checklist",
     frequency: "monthly",
-    title: "Checklist Mensal obrigatória",
+    title: "Controlo Mensal obrigatório",
   },
   {
     module: "weekly_checklist",
@@ -2821,7 +2821,7 @@ export const qualityRouter = router({
         { id: "metal_detectors", label: "Verificação de detetores de metais" },
         { id: "sensory", label: "Controlo sensorial de produto acabado" },
         { id: "shelf_life", label: "Controlo de amostras em shelf-life" },
-        { id: "monthly_checklist", label: "Checklist Mensal" },
+        { id: "monthly_checklist", label: "Controlo Mensal" },
         { id: "weekly_checklist", label: "Controlo Semanal" },
         { id: "suggestion_boxes", label: "Verificação de caixas de sugestões" },
         { id: "fragile_items", label: "Verificação de quebráveis" },
@@ -4898,7 +4898,7 @@ export const qualityRouter = router({
         if (new Set(requestedMonths).size !== requestedMonths.length)
           throw new TRPCError({
             code: "CONFLICT",
-            message: "A Checklist Mensal só pode ser publicada uma vez por mês e fábrica. Selecione apenas uma data por mês para este controlo.",
+            message: "O Controlo Mensal só pode ser publicado uma vez por mês e fábrica. Selecione apenas uma data por mês para este controlo.",
           });
         const duplicateMonthly = existing.filter(task =>
           task.module === "monthly_checklist" && task.area === "Plano do Dia" &&
@@ -4909,7 +4909,7 @@ export const qualityRouter = router({
         if (duplicateMonthly.length)
           throw new TRPCError({
             code: "CONFLICT",
-            message: `Já existe uma Checklist Mensal publicada neste ciclo: ${duplicateMonthly.map(task => `Fábrica ${task.factoryId} · ${localDateKey(new Date(task.dueAt)).slice(0, 7)}`).join("; ")}. Continue o preenchimento do plano existente; os pontos registados ao longo do mês são contabilizados nesse ciclo.`,
+            message: `Já existe um Controlo Mensal publicado neste ciclo: ${duplicateMonthly.map(task => `Fábrica ${task.factoryId} · ${localDateKey(new Date(task.dueAt)).slice(0, 7)}`).join("; ")}. Continue o preenchimento do plano existente; os pontos registados ao longo do mês são contabilizados nesse ciclo.`,
           });
       }
       const plannedDateKeys = new Set(selectedDates.map(localDateKey));

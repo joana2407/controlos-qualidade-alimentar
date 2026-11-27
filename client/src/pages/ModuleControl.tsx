@@ -1905,7 +1905,7 @@ function ModuleHeader({
   children,
 }: {
   label: string;
-  description: string;
+  description?: string;
   icon: typeof ClipboardCheck;
   critical?: boolean;
   commonToAllOperations?: boolean;
@@ -1922,8 +1922,7 @@ function ModuleHeader({
         "Controlo sensorial de produto acabado": "sensory",
         "Controlo de amostras em shelf_life": "shelf_life",
         "Controlo de amostras em shelf-life": "shelf_life",
-        "Checklist mensal": "monthly_checklist",
-        "Checklist Mensal": "monthly_checklist",
+        "Controlo Mensal": "monthly_checklist",
         "Controlo Semanal": "weekly_checklist",
         "Caixas de sugestões": "suggestion_boxes",
         Quebráveis: "fragile_items",
@@ -1994,7 +1993,7 @@ function ModuleHeader({
               <h1 className="mt-1 text-2xl font-semibold tracking-tight">
                 {label}
               </h1>
-              <p
+              {description && <p
                 className={
                   critical
                     ? "mt-1 text-sm text-red-800"
@@ -2002,7 +2001,7 @@ function ModuleHeader({
                 }
               >
                 {description}
-              </p>
+              </p>}
             </div>
           </div>
         </div>
@@ -6008,7 +6007,6 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
   const [draft, setDraft] = useState<DraftState>({
     scope, results: {}, notes: {}, saved: {},
   });
-  const [resultFilter, setResultFilter] = useState<"all" | "NC">("all");
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const latestScope = useRef(scope);
@@ -6019,7 +6017,6 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     setDraft(current => current.scope === scope
       ? current
       : { scope, results: {}, notes: {}, saved: {} });
-    setResultFilter("all");
     setSaveError("");
     setNeedsRefresh(false);
   }, [scope]);
@@ -6098,22 +6095,15 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     item.areas.includes(itemArea) && expectedSlots.has(slotKey(item.id, itemArea)) &&
     resultFor(item.id, itemArea) === "NC"
   ).length]));
-  const ncInArea = ncCountByArea.get(area) ?? 0;
-  const ncInFactory = Array.from(ncCountByArea.values()).reduce((total, count) => total + count, 0);
-  // Filtering changes only the visible cards; validation, coverage and saving
-  // continue to use the complete area, including any hidden points.
-  const visibleItems = resultFilter === "NC"
-    ? grouped.filter(item => resultFor(item.id) === "NC")
-    : grouped;
   const groupedBySection = useMemo(() => {
     const sections = new Map<string, typeof grouped>();
-    visibleItems.forEach(item => {
+    grouped.forEach(item => {
       const current = sections.get(item.section) ?? [];
       current.push(item);
       sections.set(item.section, current);
     });
     return Array.from(sections.entries());
-  }, [visibleItems]);
+  }, [grouped]);
   const applicable = grouped.filter(item => resultFor(item.id) && resultFor(item.id) !== "N/A");
   const conformity = applicable.length
     ? Math.round((applicable.filter(item => resultFor(item.id) === "C").length / applicable.length) * 100)
@@ -6218,7 +6208,6 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
       <fieldset disabled={locked} className="min-w-0 space-y-5" aria-busy={saving}>
       <ModuleHeader
         label="Controlo Semanal"
-        description="Checklist semanal específica para a fábrica e área selecionadas, baseada no modelo Excel R-P8.3(08)."
         icon={ClipboardCheck}
         hideProgress
       />
@@ -6351,35 +6340,6 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
             </CardContent>
           </Card>
         )}
-        {taskId && grouped.length > 0 && (
-          <Card className="border-0 panel-shadow">
-            <CardContent className="space-y-3 p-4 sm:p-5">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <p className="text-sm font-semibold text-slate-900">Filtros rápidos</p>
-                  <p className="mt-1 text-xs text-muted-foreground">Inclui pontos guardados e seleções em curso na área escolhida.</p>
-                </div>
-                <div role="group" aria-label="Filtros rápidos do Controlo Semanal" className="flex flex-wrap gap-2">
-                  <Button type="button" size="sm" variant={resultFilter === "all" ? "default" : "outline"}
-                    aria-label="Todos os pontos" aria-pressed={resultFilter === "all"}
-                    onClick={() => setResultFilter("all")}>
-                    Todos os pontos <span className="ml-2 rounded-md bg-current/10 px-1.5 py-0.5 font-mono-ui text-xs">{grouped.length}</span>
-                  </Button>
-                  <Button type="button" size="sm" variant={resultFilter === "NC" ? "destructive" : "outline"}
-                    className={resultFilter === "NC" ? "" : "border-red-200 text-red-700 hover:bg-red-50 hover:text-red-800"}
-                    aria-label="Apenas NC" aria-pressed={resultFilter === "NC"}
-                    onClick={() => setResultFilter("NC")}>
-                    Apenas NC <span className="ml-2 rounded-md bg-current/10 px-1.5 py-0.5 font-mono-ui text-xs">{ncInArea}</span>
-                  </Button>
-                </div>
-              </div>
-              <p role="status" className="text-xs text-muted-foreground">
-                A mostrar {visibleItems.length} de {grouped.length} pontos nesta área. {ncInFactory} NC na fábrica selecionada.
-              </p>
-              {resultFilter === "NC" && <p className="text-xs text-red-800">O filtro é apenas visual. Para guardar a área, valide também os pontos ocultos.</p>}
-            </CardContent>
-          </Card>
-        )}
         {saveError && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900">{saveError}</p>}
         {!factoryId ? <p className="text-sm text-muted-foreground">Selecione a fábrica.</p>
           : progress.isLoading ? <p role="status" className="text-sm text-muted-foreground">A carregar progresso do Controlo Semanal…</p>
@@ -6395,13 +6355,6 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
             </div>
           ) : !taskId ? <p className="rounded-xl border border-dashed bg-slate-50 p-4 text-sm text-muted-foreground">Não existe uma tarefa semanal disponível para esta fábrica.</p>
           : !grouped.length && <p className="rounded-xl border border-dashed bg-slate-50 p-4 text-sm text-muted-foreground">Não existem pontos aplicáveis nesta área.</p>}
-        {taskId && grouped.length > 0 && resultFilter === "NC" && !visibleItems.length && (
-          <div className="space-y-3 rounded-xl border border-dashed border-red-200 bg-red-50/50 p-5">
-            <p className="text-sm font-medium text-slate-900">Não existem pontos NC nesta área.</p>
-            <p className="text-sm text-muted-foreground">Consulte outra área ou volte à lista completa para continuar o preenchimento.</p>
-            <Button type="button" size="sm" variant="outline" onClick={() => setResultFilter("all")}>Mostrar todos os pontos</Button>
-          </div>
-        )}
         {groupedBySection.map(([section, sectionItems]) => (
           <div key={section} className="space-y-3">
             <div className="rounded-xl bg-slate-900 px-4 py-3 text-sm font-semibold uppercase tracking-wide text-white">{section}</div>
@@ -6552,12 +6505,12 @@ function MonthlyChecklistLegacy({ createEntry }: any) {
         });
       })
     );
-    toast.success("Checklist Mensal registada.");
+    toast.success("Controlo Mensal registado.");
   }
   return (
     <>
       <ModuleHeader
-        label="Checklist Mensal"
+        label="Controlo Mensal"
         description="Avalie os pontos por Área/Zona e acompanhe o preenchimento do mês nas três fábricas."
         icon={ClipboardCheck}
         hideProgress
@@ -6568,7 +6521,7 @@ function MonthlyChecklistLegacy({ createEntry }: any) {
             <div>
               <CardTitle>Preenchimento do mês</CardTitle>
               <CardDescription>
-                Acompanhe a conclusão da Checklist Mensal por fábrica.
+                Acompanhe a conclusão do Controlo Mensal por fábrica.
               </CardDescription>
             </div>
             {canManage && (
@@ -6696,7 +6649,7 @@ function MonthlyChecklistLegacy({ createEntry }: any) {
         })}
         {grouped.length > 0 && (
           <Button className="w-full" size="lg" disabled={createEntry.isPending}>
-            Concluir Checklist Mensal
+            Concluir Controlo Mensal
           </Button>
         )}
       </form>
@@ -6990,13 +6943,13 @@ function MonthlyChecklistV2({ createEntry }: any) {
       })
     );
     refresh();
-    toast.success("Checklist Mensal registada.");
+    toast.success("Controlo Mensal registado.");
   }
 
   return (
     <>
       <ModuleHeader
-        label="Checklist Mensal"
+        label="Controlo Mensal"
         description="Avalie os pontos por Área/Zona e acompanhe o preenchimento do mês nas três fábricas."
         icon={ClipboardCheck}
         hideProgress
@@ -7008,7 +6961,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
                 Preenchimento do mês
               </p>
               <p className="mt-1 text-xs text-slate-300">
-                Acompanhe a conclusão da Checklist Mensal nas três fábricas.
+                Acompanhe a conclusão do Controlo Mensal nas três fábricas.
               </p>
             </div>
             {canManage && (
@@ -7206,7 +7159,7 @@ function MonthlyChecklistV2({ createEntry }: any) {
               createEntry.isPending || grouped.some(item => !results[item.id])
             }
           >
-            Concluir Checklist Mensal
+            Concluir Controlo Mensal
           </Button>
         )}
       </form>
@@ -7216,13 +7169,13 @@ function MonthlyChecklistV2({ createEntry }: any) {
             <DialogTitle>Gerir pontos e Áreas/Zonas</DialogTitle>
             <DialogDescription>
               Consulte e mantenha os pontos e as Áreas/Zonas da fábrica
-              selecionada, sem sair da Checklist Mensal.
+              selecionada, sem sair do Controlo Mensal.
             </DialogDescription>
           </DialogHeader>
           <div className="rounded-2xl border border-teal-100 bg-teal-50/60 p-4">
             <div className="flex flex-col gap-1">
               <p className="font-semibold text-slate-950">
-                Áreas/Zonas da Checklist Mensal
+                Áreas/Zonas do Controlo Mensal
               </p>
               <p className="text-sm text-slate-600">
                 Crie uma nova Área/Zona ou altere o nome de uma existente. Os

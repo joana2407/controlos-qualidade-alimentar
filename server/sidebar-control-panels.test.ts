@@ -49,7 +49,7 @@ describe("navegação lateral dos painéis de controlo", () => {
     ].forEach((path) => expect(source).toContain(path));
   });
 
-  it("identifica explicitamente a Checklist Mensal no seletor de controlos", () => {
-    expect(MODULES.find((module) => module.id === "monthly_checklist")?.shortLabel).toBe("Checklist Mensal");
+  it("identifica explicitamente o Controlo Mensal no seletor de controlos", () => {
+    expect(MODULES.find((module) => module.id === "monthly_checklist")?.shortLabel).toBe("Controlo Mensal");
   });
 });
