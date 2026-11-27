@@ -6073,6 +6073,12 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
     const completed = points.filter(item => saved.has(slotKey(item.id, itemArea))).length;
     return [itemArea, { total: points.length, completed, done: points.length > 0 && completed === points.length }];
   })), [areas, items, expectedSlots, saved]);
+  // Reorder only the displayed options, preserving catalogue order within each
+  // group and the current selection, including after a successful area save.
+  const orderedAreas = useMemo(() => [
+    ...areas.filter(itemArea => !areaProgressByName.get(itemArea)?.done),
+    ...areas.filter(itemArea => areaProgressByName.get(itemArea)?.done),
+  ], [areas, areaProgressByName]);
   const selectedAreaProgress = areaProgressByName.get(area);
   const resultFor = (itemId: string, itemArea = area) => {
     const key = slotKey(itemId, itemArea);
@@ -6229,7 +6235,7 @@ export function WeeklyChecklist({ createEntry, plannedTaskId }: any) {
                   <SelectValue placeholder="Selecione a área" className="min-w-0 flex-1 whitespace-normal text-left !line-clamp-none" />
                 </SelectTrigger>
                 <SelectContent className="max-w-[calc(100vw-2rem)]">
-                  {areas.map(item => {
+                  {orderedAreas.map(item => {
                     const status = areaProgressByName.get(item)!;
                     const nc = ncCountByArea.get(item) ?? 0;
                     const statusLabel = status.done ? "Concluída" : "Pendente";
