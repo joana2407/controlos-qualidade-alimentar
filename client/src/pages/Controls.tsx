@@ -372,12 +372,7 @@ function FactoryProgressSummary({
         </p>
       </div>
     );
-  const scheduledFactories = factories.filter(
-    factory =>
-      (progress?.find(entry => entry.factoryId === factory.id)?.expected ?? 0) >
-      0
-  );
-  if (!scheduledFactories.length) return null;
+  const scheduledFactories = factories;
   return (
     <div className="mt-4 border-t border-slate-100 pt-3">
       <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
@@ -386,9 +381,18 @@ function FactoryProgressSummary({
       <div className="mt-2 space-y-1.5">
         {scheduledFactories.map(factory => {
           const item = progress?.find(entry => entry.factoryId === factory.id);
+          const expected = item?.expected ?? 0;
           const percentage = item?.percentage ?? 0;
-          const completed = percentage >= 100;
-          const inProgress = percentage > 0 && percentage < 100;
+          const hasRecords = (item?.registeredToday ?? 0) > 0 || (item?.completed ?? 0) > 0;
+          const completed = expected > 0 && percentage >= 100;
+          const inProgress = expected > 0 && percentage > 0 && percentage < 100;
+          const stateLabel = completed
+            ? "Concluída"
+            : expected === 0
+              ? "Sem plano"
+              : hasRecords
+                ? "Pendente"
+                : "Sem registos";
           const query = new URLSearchParams({
             factoryId: String(factory.id),
             pending: "1",
@@ -408,16 +412,20 @@ function FactoryProgressSummary({
               <div className="flex items-center gap-1.5">
                 {completed ? (
                   <span className="shrink-0 rounded-md bg-emerald-100 px-1.5 py-0.5 font-mono-ui font-semibold text-emerald-800">
-                    {percentage}%
+                    {stateLabel} · {percentage}%
                   </span>
-                ) : (
+                ) : expected > 0 ? (
                   <Link
                     href={target}
                     className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono-ui font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 ${inProgress ? "bg-amber-100 text-amber-800 hover:bg-amber-200" : "bg-red-100 text-red-800 hover:bg-red-200"}`}
                     aria-label={`Abrir registos pendentes de ${module} para ${factory.name}: ${percentage}%`}
                   >
-                    {percentage}%
+                    {stateLabel} · {percentage}%
                   </Link>
+                ) : (
+                  <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 font-mono-ui font-semibold text-slate-600">
+                    {stateLabel} · 0%
+                  </span>
                 )}
                 <Button
                   size="icon"

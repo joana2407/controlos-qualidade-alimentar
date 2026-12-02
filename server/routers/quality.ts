@@ -3264,7 +3264,6 @@ export const qualityRouter = router({
       const db = await requireDb();
       await reconcilePendingQualityTasks(db);
       const isShared = sharedPlanModules.has(input.module);
-      if (!isShared && input.factoryId === undefined) return [];
       const today = localDateKey(new Date());
       const [
         tasks,
@@ -3302,9 +3301,11 @@ export const qualityRouter = router({
             ? task.assigneeProfileIds
             : [];
           const taskDate = localDateKey(new Date(task.dueAt));
-          const inScope = isShared
-            ? task.factoryId === null
-            : task.factoryId === input.factoryId;
+            const inScope = isShared
+              ? task.factoryId === null
+              : input.factoryId === undefined
+                ? task.factoryId !== null
+                : task.factoryId === input.factoryId;
           const isFollowUpTask = Boolean(task.sourceEntryId);
           const isPendingOperationalTask =
             task.area === "Plano do Dia" &&

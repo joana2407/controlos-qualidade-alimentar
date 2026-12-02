@@ -242,10 +242,11 @@ type FactoryModuleProgress = {
 export const ModuleProgressContext = React.createContext<{
   items: Record<string, ModuleProgress>;
   byFactory: Record<string, FactoryModuleProgress[]>;
+  pendingTasks?: PendingControlTask[];
   isLoading: boolean;
   isError?: boolean;
   operationalDate?: Date;
-}>({ items: {}, byFactory: {}, isLoading: false });
+}>({ items: {}, byFactory: {}, pendingTasks: [], isLoading: false });
 type DailyControlEntry = {
   id: number;
   title: string;
@@ -1959,14 +1960,30 @@ function ModuleHeader({
     : "border-slate-600 bg-slate-800 text-white [&>svg]:text-slate-300";
   const progressState = React.useContext(ModuleProgressContext);
   const progress = progressState.items[helpAnchor];
-  const scheduledFactories = (progressState.byFactory[helpAnchor] ?? [])
-    .filter(item => item.expected > 0)
-    .map(item => ({
-      ...item,
-      name:
-        factories.find(factory => factory.id === item.factoryId)?.name ??
-        "Fábrica",
-    }));
+  const factoryProgress = progressState.byFactory[helpAnchor] ?? [];
+  const factoryCards = factories.map(factory => {
+    const item = factoryProgress.find(progressItem => progressItem.factoryId === factory.id);
+    const pending = (progressState.pendingTasks ?? [])
+      .filter(task => task.factoryId === factory.id)
+      .sort((left, right) => new Date(left.dueAt).getTime() - new Date(right.dueAt).getTime())[0];
+    const expected = item?.expected ?? 0;
+    const completed = item?.completed ?? 0;
+    const status = pending
+      ? "Pendente"
+      : expected === 0
+        ? "Sem plano"
+        : completed >= expected
+          ? "Concluída"
+          : completed === 0
+            ? "Sem registos"
+            : "Pendente";
+    return {
+      factory,
+      item: item ?? { factoryId: factory.id, expected, completed, registeredToday: 0, percentage: 0 },
+      pending,
+      status,
+    };
+  });
   const progressValue = progress?.percentage ?? 0;
 
   return (
@@ -2180,11 +2197,11 @@ function ModuleHeader({
                   : "Sem controlos agendados"}
               </p>
             </>
-          ) : scheduledFactories.length ? (
+          ) : factoryCards.length ? (
             <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {scheduledFactories.map(item => (
+              {factoryCards.map(({ factory, item, pending, status }) => (
                 <div
-                  key={item.factoryId}
+                  key={factory.id}
                   className={
                     critical
                       ? "rounded-xl border border-red-100 bg-white p-3"
@@ -2199,16 +2216,19 @@ function ModuleHeader({
                           : "text-sm font-medium text-white"
                       }
                     >
-                      {item.name}
+                      {factory.name}
                     </p>
                     <span
-                      className={
-                        critical
-                          ? "font-mono-ui text-sm text-red-800"
-                          : "font-mono-ui text-sm text-teal-300"
-                      }
+                      className={`rounded-full px-2 py-1 text-[11px] font-semibold ${
+                        status === "Concluída"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : status === "Pendente" || status === "Sem registos"
+                            ? "bg-amber-500/20 text-amber-200"
+                            : "bg-slate-600/50 text-slate-300"
+                      }`}
                     >
-                      {item.percentage}%
+                      <span>{status}</span>
+                      <span className="ml-1">{item.percentage}%</span>
                     </span>
                   </div>
                   <Progress value={item.percentage} className="mt-3 h-2" />
@@ -2219,10 +2239,17 @@ function ModuleHeader({
                         : "mt-2 text-xs text-slate-300"
                     }
                   >
-                    {item.completed} de {item.expected} controlo
-                    {item.expected === 1 ? "" : "s"} concluído
-                    {item.completed === 1 ? "" : "s"}
+                    {item.expected > 0
+                      ? `${item.completed} de ${item.expected} verificações · ${item.percentage}%`
+                      : pending
+                        ? `Pendente desde ${new Date(pending.dueAt).toLocaleDateString("pt-PT")}`
+                        : "Não existe plano publicado para esta data"}
                   </p>
+                  {pending?.title && (
+                    <p className={critical ? "mt-1 text-xs text-red-800" : "mt-1 text-xs text-amber-200"}>
+                      {pending.title}
+                    </p>
+                  )}
                 </div>
               ))}
             </div>
@@ -2764,9 +2791,15 @@ export default function ModuleControl() {
     [activeProfile?.id, config?.id, factoryId, isSharedControl]
   );
   const pendingTasks = trpc.quality.pendingControlTasks?.useQuery?.(
-    pendingTasksInput,
-    { enabled: Boolean(config) && (isSharedControl || Boolean(factoryId)) }
+    { ...pendingTasksInput, factoryId: isSharedControl ? null : undefined },
+    { enabled: Boolean(config) }
   ) ?? { data: undefined, isLoading: false };
+  const pendingTasksForSelectedFactory = useMemo(
+    () => isSharedControl
+      ? ((pendingTasks.data ?? []) as PendingControlTask[])
+      : ((pendingTasks.data ?? []) as PendingControlTask[]).filter(task => task.factoryId === Number(factoryId)),
+    [factoryId, isSharedControl, pendingTasks.data]
+  );
   const utils = trpc.useUtils();
   const [performedDate, setPerformedDate] = useState("");
   const [retroactiveReason, setRetroactiveReason] = useState<
@@ -2885,7 +2918,7 @@ export default function ModuleControl() {
     bphfCriteria: authorization.data?.bphfCriteria,
     bphfCriterionTaskIds: authorization.data?.bphfCriterionTaskIds,
     metalDetectorLines: authorization.data?.metalDetectorLines,
-    pendingTasks: (pendingTasks.data ?? []) as PendingControlTask[],
+    pendingTasks: pendingTasksForSelectedFactory,
     pendingTasksLoading: pendingTasks.isLoading,
     foodDefenseEntries:
       module === "food_defense"
@@ -2913,6 +2946,7 @@ export default function ModuleControl() {
               (dashboard.data?.moduleProgressByFactory as
                 | Record<string, FactoryModuleProgress[]>
                 | undefined) ?? {},
+            pendingTasks: (pendingTasks.data ?? []) as PendingControlTask[],
             isLoading: dashboard.isLoading,
           }}
         >
@@ -2961,6 +2995,7 @@ export default function ModuleControl() {
               (dashboard.data?.moduleProgressByFactory as
                 | Record<string, FactoryModuleProgress[]>
                 | undefined) ?? {},
+            pendingTasks: (pendingTasks.data ?? []) as PendingControlTask[],
             isLoading: dashboard.isLoading,
           }}
         >
@@ -3010,6 +3045,7 @@ export default function ModuleControl() {
             (dashboard.data?.moduleProgressByFactory as
               | Record<string, FactoryModuleProgress[]>
               | undefined) ?? {},
+          pendingTasks: (pendingTasks.data ?? []) as PendingControlTask[],
           isLoading: dashboard.isLoading,
           isError: dashboard.isError,
           operationalDate: progressDateInput,
