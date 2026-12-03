@@ -42,6 +42,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useQualityAccess } from "@/contexts/QualityAccessContext";
 import { dateFormat, moduleLabel, MODULES } from "@/lib/quality";
 import { groupControlTasks } from "@/lib/taskGrouping";
+import { retryOperationalQuery } from "@/lib/operationalSession";
 import {
   isOperationalBusinessDay,
   nextOperationalBusinessDay,
@@ -449,7 +450,13 @@ export default function Controls() {
   const { canManage, activeProfile } = useQualityAccess();
   const [, setLocation] = useLocation();
   const utils = trpc.useUtils();
-  const meta = trpc.quality.metadata.useQuery();
+  const meta = trpc.quality.metadata.useQuery(undefined, {
+    enabled: Boolean(activeProfile),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    retry: retryOperationalQuery,
+  });
   const team = trpc.quality.accessStatus.useQuery();
   const bphfCatalog = trpc.controlConfiguration?.catalog?.useQuery(
     { module: "bphf" },
@@ -651,6 +658,10 @@ export default function Controls() {
       evidencePhotos: [],
     });
   }, [reportTask, tasks.data]);
+
+  useEffect(() => {
+    if (planOpen && activeProfile) void meta.refetch();
+  }, [activeProfile, meta.refetch, planOpen]);
 
   const invalidateTasks = () => {
     utils.quality.dashboard.invalidate();
@@ -1415,20 +1426,45 @@ export default function Controls() {
                       <div className="space-y-2 lg:col-span-3">
                         <Label>Fábricas / linhas</Label>
                         <div className="flex flex-wrap gap-3 rounded-lg border bg-white p-3">
-                          {(meta.data?.factories ?? []).map(factory => (
-                            <label
-                              key={factory.id}
-                              className="flex items-center gap-2 text-sm"
-                            >
-                              <Checkbox
-                                checked={planFactoryIds.includes(factory.id)}
-                                onCheckedChange={() =>
-                                  togglePlanFactory(factory.id)
-                                }
-                              />
-                              {factory.name}
-                            </label>
-                          ))}
+                          {meta.isLoading || meta.isFetching ? (
+                            <p className="text-sm text-slate-600" role="status">
+                              A carregar as fábricas…
+                            </p>
+                          ) : meta.error ? (
+                            <div className="flex w-full flex-wrap items-center gap-3" role="alert">
+                              <p className="text-sm text-red-700">
+                                Não foi possível carregar as fábricas. Verifique a sessão e tente novamente.
+                              </p>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => void meta.refetch()}
+                              >
+                                Tentar novamente
+                              </Button>
+                            </div>
+                          ) : meta.data?.factories?.length ? (
+                            meta.data.factories.map(factory => (
+                              <label
+                                key={factory.id}
+                                className="flex items-center gap-2 text-sm"
+                              >
+                                <Checkbox
+                                  aria-label={factory.name}
+                                  checked={planFactoryIds.includes(factory.id)}
+                                  onCheckedChange={() =>
+                                    togglePlanFactory(factory.id)
+                                  }
+                                />
+                                {factory.name}
+                              </label>
+                            ))
+                          ) : (
+                            <p className="text-sm text-amber-800" role="status">
+                              Não existem fábricas configuradas para selecionar.
+                            </p>
+                          )}
                         </div>
                       </div>
                       <div className="space-y-2 lg:col-span-2">
