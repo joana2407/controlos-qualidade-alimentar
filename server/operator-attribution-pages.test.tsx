@@ -107,6 +107,8 @@ describe("autoria operacional nas páginas", () => {
   it("permite adicionar várias datas úteis antes de publicar o Plano do Dia", () => {
     render(<Controls />);
     fireEvent.click(screen.getByRole("button", { name: "Novo plano" }));
+    expect(screen.getByLabelText("Fábrica 1 (Fatiado)")).toBeTruthy();
+    expect(screen.getByLabelText("Fábrica 2 (granel)")).toBeTruthy();
     const dateInput = screen.getByLabelText("Data a adicionar") as HTMLInputElement;
 
     fireEvent.change(dateInput, { target: { value: "2026-09-01" } });

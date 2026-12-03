@@ -660,8 +660,12 @@ export default function Controls() {
   }, [reportTask, tasks.data]);
 
   useEffect(() => {
-    if (planOpen && activeProfile) void meta.refetch();
-  }, [activeProfile, meta.refetch, planOpen]);
+    if (planOpen && activeProfile?.id) void meta.refetch();
+    // A refetch é deliberadamente omitida das dependências: a referência da
+    // função pode mudar quando o React Query atualiza o estado e isso criaria
+    // um ciclo de pedidos enquanto o Plano do Dia estivesse aberto.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProfile?.id, planOpen]);
 
   const invalidateTasks = () => {
     utils.quality.dashboard.invalidate();
@@ -1426,7 +1430,30 @@ export default function Controls() {
                       <div className="space-y-2 lg:col-span-3">
                         <Label>Fábricas / linhas</Label>
                         <div className="flex flex-wrap gap-3 rounded-lg border bg-white p-3">
-                          {meta.isLoading || meta.isFetching ? (
+                          {meta.data?.factories?.length ? (
+                            <>
+                              {meta.data.factories.map(factory => (
+                                <label
+                                  key={factory.id}
+                                  className="flex items-center gap-2 text-sm"
+                                >
+                                  <Checkbox
+                                    aria-label={factory.name}
+                                    checked={planFactoryIds.includes(factory.id)}
+                                    onCheckedChange={() =>
+                                      togglePlanFactory(factory.id)
+                                    }
+                                  />
+                                  {factory.name}
+                                </label>
+                              ))}
+                              {meta.isFetching && (
+                                <p className="w-full text-xs text-slate-500" role="status">
+                                  A atualizar a lista de fábricas…
+                                </p>
+                              )}
+                            </>
+                          ) : meta.isLoading || meta.isFetching ? (
                             <p className="text-sm text-slate-600" role="status">
                               A carregar as fábricas…
                             </p>
@@ -1444,22 +1471,6 @@ export default function Controls() {
                                 Tentar novamente
                               </Button>
                             </div>
-                          ) : meta.data?.factories?.length ? (
-                            meta.data.factories.map(factory => (
-                              <label
-                                key={factory.id}
-                                className="flex items-center gap-2 text-sm"
-                              >
-                                <Checkbox
-                                  aria-label={factory.name}
-                                  checked={planFactoryIds.includes(factory.id)}
-                                  onCheckedChange={() =>
-                                    togglePlanFactory(factory.id)
-                                  }
-                                />
-                                {factory.name}
-                              </label>
-                            ))
                           ) : (
                             <p className="text-sm text-amber-800" role="status">
                               Não existem fábricas configuradas para selecionar.
