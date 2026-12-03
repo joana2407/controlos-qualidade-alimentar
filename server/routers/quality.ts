@@ -84,7 +84,7 @@ import { createControlEntryInput } from "../control-entry.input";
 import { fragileInspectionCycleAt } from "../../shared/fragile-cycle";
 import { normalizeCatalogEntry } from "../control-catalog.entry-validation";
 import { getControlCatalog, loadControlCatalogs } from "../control-catalog.service";
-import { catalogueForTask, catalogAreasForFactory, catalogPointsForFactory, type CatalogPoint, type ControlCatalog } from "../../shared/control-catalog";
+import { catalogueForTask, catalogAreasForFactory, catalogPointsForFactory, CONFIGURABLE_CONTROL_MODULES, type CatalogPoint, type ControlCatalog, type ConfigurableControlModule } from "../../shared/control-catalog";
 import { weeklyChecklistEntryFields } from "../../shared/weekly-checklist";
 import { fragileRoutineEntryDueDate, isFragileRoutineEntry } from "../../shared/fragile-routine";
 import {
@@ -4914,6 +4914,12 @@ export const qualityRouter = router({
           code: "BAD_REQUEST",
           message: "Selecione responsáveis ativos para o Plano do Dia.",
         });
+      const existingEntriesQuery = input.modules.includes("fragile_items")
+        ? db
+            .select()
+            .from(controlEntries)
+            .orderBy(desc(controlEntries.completedAt))
+        : Promise.resolve([] as any[]);
       const [existing, areaCatalog, monthlyItems, monthlyAssignments, factoryCatalog, monthlyAreaAssignments, monthlyAreaRows, nativeFragileCatalog, existingEntries] =
         await Promise.all([
           db.select().from(controlTasks),
@@ -4927,23 +4933,28 @@ export const qualityRouter = router({
           db.select().from(checklistItemAreas),
           db.select().from(checklistAreas),
           db.select().from(fragileItems).orderBy(fragileItems.sortOrder),
-          db
-            .select()
-            .from(controlEntries)
-            .orderBy(desc(controlEntries.completedAt)),
+          existingEntriesQuery,
         ]);
       const fragileCatalog = resolvedFragileRoutineItems(nativeFragileCatalog, existing, existingEntries);
-      const catalogs = await loadControlCatalogs(db);
+      const catalogModules = input.modules.filter(
+        (module): module is ConfigurableControlModule =>
+          (CONFIGURABLE_CONTROL_MODULES as readonly string[]).includes(module)
+      );
+      const catalogs = await loadControlCatalogs(db, catalogModules);
       const selectedFactories = Array.from(new Set(input.factoryIds));
-      const activeBphfCriteria = Array.from(new Set(catalogs.bphf.points.filter(point => point.active).map(point => point.label)));
+      const activeBphfCriteria = input.modules.includes("bphf")
+        ? Array.from(new Set(catalogs.bphf.points.filter(point => point.active).map(point => point.label)))
+        : [];
       const plannedBphfCriteria = input.modules.includes("bphf")
         ? Array.from(new Set(input.bphfCriteria ?? activeBphfCriteria))
         : null;
       if (plannedBphfCriteria?.some(criterion => !activeBphfCriteria.includes(criterion)))
         throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione verificações BPHF ativas no catálogo de configuração." });
-      const temperatureFactories = selectedFactories.filter(factoryId =>
-        catalogPointsForFactory(catalogs.temperature_controls, factoryId).length > 0
-      );
+      const temperatureFactories = input.modules.includes("temperature_controls")
+        ? selectedFactories.filter(factoryId =>
+            catalogPointsForFactory(catalogs.temperature_controls, factoryId).length > 0
+          )
+        : [];
       const plannedMetalDetectorLinesByFactory = input.modules.includes("metal_detectors")
         ? Object.fromEntries(selectedFactories.map(factoryId => {
             const configuredLines = catalogPointsForFactory(catalogs.metal_detectors, factoryId).map(point => point.label);

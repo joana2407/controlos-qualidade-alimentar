@@ -510,10 +510,11 @@ export async function getControlCatalog(
 }
 
 export async function loadControlCatalogs(
-  db: ControlCatalogReader
+  db: ControlCatalogReader,
+  modules: readonly ConfigurableControlModule[] = CONFIGURABLE_CONTROL_MODULES
 ): Promise<Record<ConfigurableControlModule, ControlCatalog>> {
   const entries = await Promise.all(
-    CONFIGURABLE_CONTROL_MODULES.map(
+    Array.from(new Set(modules)).map(
       async module => [module, await getControlCatalog(db, module)] as const
     )
   );
