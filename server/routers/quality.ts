@@ -3534,7 +3534,6 @@ export const qualityRouter = router({
     )
     .query(async ({ input }) => {
       const db = await requireDb();
-      await reconcilePendingQualityTasks(db);
       const [
         tasks,
         ncs,
@@ -4456,7 +4455,6 @@ export const qualityRouter = router({
     )
     .query(async ({ ctx, input }) => {
       const db = await requireDb();
-      await reconcilePendingQualityTasks(db);
       const [
         tasks,
         entries,
