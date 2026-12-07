@@ -3262,7 +3262,6 @@ export const qualityRouter = router({
     )
     .query(async ({ ctx, input }) => {
       const db = await requireDb();
-      await reconcilePendingQualityTasks(db);
       const isShared = sharedPlanModules.has(input.module);
       const today = localDateKey(new Date());
       const [

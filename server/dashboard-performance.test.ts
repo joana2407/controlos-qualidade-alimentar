@@ -22,4 +22,9 @@ describe("carregamento operacional", () => {
     const listTasks = blockBetween("  listTasks: qualitySessionProcedure", "  createTask:");
     expect(listTasks).not.toContain("reconcilePendingQualityTasks(db)");
   });
+
+  it("não executa reconciliação histórica completa ao carregar pendências de um módulo", () => {
+    const pendingTasks = blockBetween("  pendingControlTasks: qualitySessionProcedure", "  listFactories:");
+    expect(pendingTasks).not.toContain("reconcilePendingQualityTasks(db)");
+  });
 });
